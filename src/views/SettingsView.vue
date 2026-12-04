@@ -197,59 +197,59 @@ const handleReset = () => {
             <div>
               <p class="text-sm font-bold text-gray-900 dark:text-white">图片压缩与保留策略</p>
               <p class="mt-1 text-xs leading-relaxed text-gray-500 dark:text-gray-400">
-                压缩时自动转为 WebP；「原始」仅传原图；「双份共存」同时上传压缩 WebP 与原图（GIF 或未压缩图仅存一份，原图超限时弹窗确认是否仅传 WebP）。
+                与首页上传策略实时双向同步；「仅原图」不压缩，「仅 WebP」自动转为 WebP，「双份共存」同时上传压缩 WebP 与原图（GIF 或未压缩图仅存一份，原图超限时弹窗确认是否仅传 WebP）。
                 当前：{{ currentModeText }}
               </p>
             </div>
+            <!-- 第一行：策略三选一（与首页顺序完全一致：仅原图 / 仅 WebP / 双份共存） -->
             <div class="flex flex-wrap gap-2">
               <button
-                @click="settings.uploadMode = 'original'"
-                class="flex min-w-[64px] flex-col items-center rounded-xl px-3 py-2 text-sm font-bold transition-all"
+                v-for="m in ([
+                  { value: 'original', label: '仅原图', hint: '不压缩' },
+                  { value: 'webp', label: '仅 WebP', hint: '省空间' },
+                  { value: 'both', label: '双份共存', hint: 'WebP+原图' },
+                ] as const)"
+                :key="m.value"
+                @click="settings.uploadMode = m.value"
+                class="flex min-w-[76px] flex-col items-center rounded-xl px-3.5 py-2 text-sm font-bold transition-all"
                 :class="
-                  settings.uploadMode === 'original'
+                  settings.uploadMode === m.value
                     ? 'brand-gradient text-white shadow-lg shadow-indigo-500/25'
                     : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
                 "
               >
-                <span>原始</span>
+                <span>{{ m.label }}</span>
                 <span
                   class="text-[10px] font-medium"
-                  :class="settings.uploadMode === 'original' ? 'text-white/80' : 'text-gray-400 dark:text-gray-500'"
-                >仅传原图</span>
+                  :class="settings.uploadMode === m.value ? 'text-white/80' : 'text-gray-400 dark:text-gray-500'"
+                >{{ m.hint }}</span>
               </button>
-              <button
-                @click="settings.uploadMode = 'both'"
-                class="flex min-w-[72px] flex-col items-center rounded-xl px-3 py-2 text-sm font-bold transition-all"
-                :class="
-                  settings.uploadMode === 'both'
-                    ? 'brand-gradient text-white shadow-lg shadow-indigo-500/25'
-                    : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
-                "
-              >
-                <span>双份共存</span>
-                <span
-                  class="text-[10px] font-medium"
-                  :class="settings.uploadMode === 'both' ? 'text-white/80' : 'text-gray-400 dark:text-gray-500'"
-                >WebP+原图</span>
-              </button>
-              <button
-                v-for="q in qualityOptions"
-                :key="q.value"
-                @click="pickQuality(q.value)"
-                class="flex min-w-[64px] flex-col items-center rounded-xl px-3 py-2 text-sm font-bold transition-all"
-                :class="
-                  settings.uploadMode !== 'original' && settings.quality === q.value
-                    ? 'brand-gradient text-white shadow-lg shadow-indigo-500/25'
-                    : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
-                "
-              >
-                <span>{{ q.label }}</span>
-                <span
-                  v-if="q.hint"
-                  class="text-[10px] font-medium"
-                  :class="settings.uploadMode !== 'original' && settings.quality === q.value ? 'text-white/80' : 'text-gray-400 dark:text-gray-500'"
-                >{{ q.hint }}</span>
-              </button>
+            </div>
+            <!-- 第二行：WebP 压缩质量档位（仅原图模式下置灰） -->
+            <div class="flex flex-col gap-2 transition-opacity" :class="settings.uploadMode === 'original' ? 'opacity-50' : ''">
+              <span class="text-xs font-semibold text-gray-500 dark:text-gray-400">
+                WebP 压缩质量{{ settings.uploadMode === 'original' ? '（仅原图模式下不生效）' : '' }}
+              </span>
+              <div class="flex flex-wrap gap-2">
+                <button
+                  v-for="q in qualityOptions"
+                  :key="q.value"
+                  @click="pickQuality(q.value)"
+                  class="flex min-w-[64px] flex-col items-center rounded-xl px-3 py-2 text-sm font-bold transition-all"
+                  :class="
+                    settings.uploadMode !== 'original' && settings.quality === q.value
+                      ? 'brand-gradient text-white shadow-lg shadow-indigo-500/25'
+                      : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
+                  "
+                >
+                  <span>{{ q.label }}</span>
+                  <span
+                    v-if="q.hint"
+                    class="text-[10px] font-medium"
+                    :class="settings.uploadMode !== 'original' && settings.quality === q.value ? 'text-white/80' : 'text-gray-400 dark:text-gray-500'"
+                  >{{ q.hint }}</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

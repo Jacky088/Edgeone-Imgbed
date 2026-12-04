@@ -403,13 +403,29 @@ const goBatch = () => router.push('/admin')
       <!-- 上传区 -->
       <div class="card overflow-hidden p-4 sm:p-6">
         <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span class="text-gray-500 dark:text-gray-400">上传策略</span>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-medium text-gray-500 dark:text-gray-400">上传策略</span>
+            <span class="text-gray-400 dark:text-gray-500">·</span>
+            <span class="text-gray-500 dark:text-gray-400">
+              {{
+                settings.uploadMode === 'original'
+                  ? '不压缩不转换'
+                  : `WebP 质量 ${settings.quality}${settings.maxDimension ? ` · ≤${settings.maxDimension}px` : ''}`
+              }}
+            </span>
+            <RouterLink
+              to="/settings"
+              class="font-semibold text-indigo-600 hover:underline dark:text-indigo-400"
+            >
+              调整参数 →
+            </RouterLink>
+          </div>
           <div class="inline-flex items-center gap-1 rounded-xl bg-gray-100 p-1 dark:bg-gray-800">
             <button
               v-for="opt in ([
+                { value: 'original', label: '仅原图' },
                 { value: 'webp', label: '仅 WebP' },
                 { value: 'both', label: '双份共存' },
-                { value: 'original', label: '仅原图' },
               ] as const)"
               :key="opt.value"
               @click="settings.uploadMode = opt.value"
