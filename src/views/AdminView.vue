@@ -34,7 +34,7 @@ import {
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import { buildFormats } from '@/utils/formatLinks'
-import { formatCompactSize } from '@/utils/format'
+import { formatCompactSize, formatTypeBadge } from '@/utils/format'
 import { copyTextFallback } from '@/utils/clipboard'
 import { useUploadSettings } from '@/composables/useUploadSettings'
 import { flushPendingRecords } from '@/utils/pendingRecords'
@@ -48,6 +48,8 @@ interface ImageRecord {
   id: string
   name: string
   url: string
+  originalUrl?: string
+  originalSize?: number
   thumbnailUrl?: string
   size: number
   type: string
@@ -409,7 +411,7 @@ const deleting = ref(false)
 const showDeleteDialog = computed(() => !!pendingDelete.value || pendingBatchDelete.value)
 
 const closeDeleteDialog = () => {
-  if (deleting.value) return
+  if (deleting.value || batchDeleting.value) return
   pendingDelete.value = null
   pendingBatchDelete.value = false
 }
@@ -836,15 +838,11 @@ const copySelected = (key: 'url' | 'markdown' | 'html' | 'bbcode') => {
   copyText(text, `已复制 ${selectedList.value.length} 条${label}`)
 }
 
-// 批量删除：回收站 = 弹窗确认后彻底删除；正常列表 = 直接软删除（toast 可撤销）
+// 批量删除：无论正常列表（移入回收站）还是回收站（彻底删除），均经弹窗二次确认防误操作
 const batchDeleting = ref(false)
 const askBatchDelete = () => {
   if (selectedList.value.length === 0) return
-  if (trashMode.value) {
-    pendingBatchDelete.value = true
-  } else {
-    handleBatchDelete()
-  }
+  pendingBatchDelete.value = true
 }
 const handleBatchDelete = async () => {
   if (batchDeleting.value || selectedList.value.length === 0) return
@@ -914,10 +912,12 @@ const handleBatchDelete = async () => {
 const exportRecords = (scope: 'all' | 'selected') => {
   const items = scope === 'selected' ? selectedList.value : filteredList.value
   if (items.length === 0) return
-  const payload = items.map(({ id, name, url, thumbnailUrl, size, type, createdAt }) => ({
+  const payload = items.map(({ id, name, url, originalUrl, originalSize, thumbnailUrl, size, type, createdAt }) => ({
     id,
     name,
     url,
+    originalUrl,
+    originalSize,
     thumbnailUrl,
     size,
     type,
@@ -1869,14 +1869,14 @@ onUnmounted(() => {
                   <span v-if="!trashMode && isNewRecord(item)" class="mr-1 inline-block rounded bg-indigo-500 px-1 align-middle text-[9px] font-bold leading-4 text-white">新</span><template v-for="(seg, i) in highlightName(item.name)" :key="i"><mark v-if="seg.hit" class="rounded-sm bg-amber-200/70 px-0.5 text-inherit dark:bg-amber-500/30">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template>
                 </p>
                 <div class="mt-0.5 flex items-center gap-2 text-xs text-gray-400 dark:text-gray-500">
-                  <a :href="item.url" target="_blank" rel="noopener noreferrer" class="inline-flex shrink-0 items-center gap-0.5 text-indigo-600 hover:underline dark:text-indigo-400">
+                  <a :href="item.originalUrl || item.url" target="_blank" rel="noopener noreferrer" class="inline-flex shrink-0 items-center gap-0.5 text-indigo-600 hover:underline dark:text-indigo-400">
                     查看原图 <ExternalLink class="h-3 w-3" />
                   </a>
                   <span class="whitespace-nowrap tabular-nums">{{ formatSize(item.size) }}</span>
                   <!-- 中屏起显示尺寸与格式 -->
                   <span v-if="item.width" class="hidden whitespace-nowrap tabular-nums lg:inline">{{ item.width }}×{{ item.height }}</span>
                   <span class="hidden rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-gray-500 md:inline dark:bg-gray-800 dark:text-gray-400">
-                    {{ (item.type || '').split('/')[1] }}
+                    {{ formatTypeBadge(item.type, item.originalUrl) }}
                   </span>
                   <!-- 大屏显示时间 -->
                   <span class="hidden whitespace-nowrap tabular-nums xl:inline">{{ formatDate(item.createdAt) }}</span>
@@ -2017,7 +2017,7 @@ onUnmounted(() => {
           </div>
           <!-- 元信息 -->
           <p class="mt-2 text-[11px] tabular-nums text-white/60">
-            <template v-if="lightboxItem.width">{{ lightboxItem.width }}×{{ lightboxItem.height }} · </template>{{ formatSize(lightboxItem.size) }} · {{ formatDate(lightboxItem.createdAt) }}
+            <template v-if="lightboxItem.width">{{ lightboxItem.width }}×{{ lightboxItem.height }} · </template>{{ formatTypeBadge(lightboxItem.type, lightboxItem.originalUrl) }} · {{ formatSize(lightboxItem.size) }} · {{ formatDate(lightboxItem.createdAt) }}
           </p>
           <!-- 操作条 -->
           <div class="mt-3 flex max-w-full flex-wrap items-center justify-center gap-2">
@@ -2030,8 +2030,16 @@ onUnmounted(() => {
             >
               <component :is="fmt.icon" class="h-3.5 w-3.5" />{{ fmt.label }}
             </button>
+            <button
+              v-if="lightboxItem.originalUrl"
+              @click="copyFormat({ ...lightboxItem, url: lightboxItem.originalUrl }, 'url')"
+              title="复制原图直链"
+              class="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-white/10 px-2.5 text-xs font-semibold text-white transition-colors hover:bg-white/20"
+            >
+              <Copy class="h-3.5 w-3.5" />复制原图
+            </button>
             <a
-              :href="lightboxItem.url"
+              :href="lightboxItem.originalUrl || lightboxItem.url"
               target="_blank"
               rel="noopener noreferrer"
               class="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-white/10 px-2.5 text-xs font-semibold text-white transition-colors hover:bg-white/20"
@@ -2060,13 +2068,24 @@ onUnmounted(() => {
 
   </Teleport>
 
-  <!-- 删除确认弹窗（回收站彻底删除专用；正常列表软删除免确认、toast 可撤销） -->
+  <!-- 删除确认弹窗（回收站彻底删除 & 正常列表批量移入回收站共用） -->
   <ConfirmDialog
     :open="showDeleteDialog"
-    :title="pendingBatchDelete ? `彻底删除这 ${selectedList.length} 条记录？` : '彻底删除这条记录？'"
-    description="将从 KV 中彻底移除记录，并同步删除 CNB 上的原图文件，此操作不可恢复。"
-    confirm-text="彻底删除"
-    :loading="deleting"
+    :title="
+      pendingBatchDelete
+        ? trashMode
+          ? `彻底删除这 ${selectedList.length} 条记录？`
+          : `将这 ${selectedList.length} 条记录移入回收站？`
+        : '彻底删除这条记录？'
+    "
+    :description="
+      trashMode
+        ? '将从 KV 中彻底移除记录，并同步删除存储桶上的源文件，此操作不可恢复。'
+        : '移入回收站后 30 天内可随时恢复，到期后将自动彻底清理。'
+    "
+    :confirm-text="trashMode ? '彻底删除' : '移入回收站'"
+    :tone="trashMode ? 'danger' : 'warning'"
+    :loading="deleting || batchDeleting"
     @confirm="pendingBatchDelete ? handleBatchDelete() : pendingDelete && handleDelete(pendingDelete)"
     @cancel="closeDeleteDialog"
   >

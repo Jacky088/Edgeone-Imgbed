@@ -13,6 +13,9 @@ import {
 import { verifyAuthToken as verifyAuthTokenEdge } from '../functions/image-records/_lib.js'
 import { createSharedWindowLimiter, sanitizeLimitKey } from '../node-functions/api/_middleware'
 import { isMainImagePath } from '../node-functions/api/_utils'
+import { assertSafeS3Endpoint } from '../node-functions/api/_s3'
+import { decryptKvSecret } from '../node-functions/api/_storage'
+import { encryptKvSecret } from '../functions/image-records/_lib.js'
 
 // _utils.ts 顶层 import crypto from 'node:crypto'，Node 环境直接可跑
 beforeAll(() => {
@@ -261,5 +264,42 @@ describe('isMainImagePath（CNB 实测计数口径：缩略图不计张数）', 
     const totalBytes = list.reduce((s, i) => s + i.size_in_byte, 0)
     expect(mains).toHaveLength(6)
     expect(totalBytes).toBe(2310) // 体积仍全量（主图+缩略图都占空间）
+  })
+})
+
+describe('安全增强回归测试（SSRF / 口令指纹 / KV 凭证加解密）', () => {
+  it('assertSafeS3Endpoint 拦截内网、回环、元数据 IP 与非 https', async () => {
+    delete process.env.ALLOW_LOCAL_S3
+    await expect(assertSafeS3Endpoint('http://127.0.0.1:9000')).rejects.toThrow()
+    await expect(assertSafeS3Endpoint('https://127.0.0.1:9000')).rejects.toThrow()
+    await expect(assertSafeS3Endpoint('https://169.254.169.254')).rejects.toThrow()
+    await expect(assertSafeS3Endpoint('https://192.168.1.10')).rejects.toThrow()
+    await expect(assertSafeS3Endpoint('https://localhost:9000')).rejects.toThrow()
+    await expect(assertSafeS3Endpoint('https://user:pass@s3.example.com')).rejects.toThrow()
+    await expect(assertSafeS3Endpoint('https://1.1.1.1')).resolves.toBeUndefined()
+  })
+
+  it('修改 SITE_PASSWORD 后旧 token 在 Node 与 Edge 两侧均自动失效', async () => {
+    const prevPwd = process.env.SITE_PASSWORD
+    try {
+      process.env.SITE_PASSWORD = 'old-password'
+      const token = signAuthToken(false)
+      expect(verifyAuthToken(token)).toBe(true)
+      expect(await verifyAuthTokenEdge(token, { AUTH_SECRET: 'test-secret', SITE_PASSWORD: 'old-password' })).toBe(true)
+
+      process.env.SITE_PASSWORD = 'new-password'
+      expect(verifyAuthToken(token)).toBe(false)
+      expect(await verifyAuthTokenEdge(token, { AUTH_SECRET: 'test-secret', SITE_PASSWORD: 'new-password' })).toBe(false)
+    } finally {
+      if (prevPwd === undefined) delete process.env.SITE_PASSWORD
+      else process.env.SITE_PASSWORD = prevPwd
+    }
+  })
+
+  it('Edge AES-GCM 加密的 S3 凭证可被 Node 侧正确解密，历史明文兼容原样返回', async () => {
+    const cipher = await encryptKvSecret('my-super-secret-key', 'test-secret')
+    expect(cipher).toMatch(/^enc:v1:/)
+    expect(decryptKvSecret(cipher, 'test-secret')).toBe('my-super-secret-key')
+    expect(decryptKvSecret('legacy-plaintext-key', 'test-secret')).toBe('legacy-plaintext-key')
   })
 })

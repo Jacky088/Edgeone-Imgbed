@@ -5,6 +5,8 @@ export interface PendingRecord {
   id: string
   name: string
   url: string
+  originalUrl?: string
+  originalSize?: number
   thumbnailUrl?: string
   size: number
   type: string

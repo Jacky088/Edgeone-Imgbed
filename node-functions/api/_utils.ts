@@ -25,14 +25,24 @@ export function getInternalAuthSecret(): string | null {
 }
 
 /**
+ * 站点口令指纹（8 位 base64url）：嵌入 token payload，改密后旧 token 自动失效
+ */
+function getPasswordFingerprint(): string {
+  const pwd = process.env.SITE_PASSWORD
+  if (!pwd) return ''
+  return crypto.createHash('sha256').update(pwd).digest('base64url').slice(0, 8)
+}
+
+/**
  * 签发访问 token（HMAC-SHA256 签名 + 过期时间，替代旧的固定字符串）
  * @param remember 勾选"记住我"时签发 7 天长效 token
  */
 function signAuthToken(remember: boolean = false): string {
   const ttl = remember ? REMEMBER_TOKEN_TTL_MS : AUTH_TOKEN_TTL_MS
-  const payload = Buffer.from(
-    JSON.stringify({ exp: Date.now() + ttl, nonce: crypto.randomUUID() }),
-  ).toString('base64url')
+  const pf = getPasswordFingerprint()
+  const payloadObj: Record<string, unknown> = { exp: Date.now() + ttl, nonce: crypto.randomUUID() }
+  if (pf) payloadObj.pf = pf
+  const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url')
   const sig = crypto
     .createHmac('sha256', getAuthSecret())
     .update(payload)
@@ -41,7 +51,7 @@ function signAuthToken(remember: boolean = false): string {
 }
 
 /**
- * 校验访问 token 的签名与有效期
+ * 校验访问 token 的签名、有效期与口令指纹
  */
 function verifyAuthToken(token: string): boolean {
   const [payload, sig] = token.split('.')
@@ -53,7 +63,12 @@ function verifyAuthToken(token: string): boolean {
       return false
     }
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString())
-    return typeof data.exp === 'number' && data.exp > Date.now()
+    if (typeof data.exp !== 'number' || data.exp <= Date.now()) return false
+    const expectedPf = getPasswordFingerprint()
+    if (expectedPf && typeof data.pf === 'string' && data.pf !== expectedPf) {
+      return false
+    }
+    return true
   } catch {
     return false
   }
@@ -294,6 +309,82 @@ async function fetchCnbStorageUsage(
  */
 const ALLOWED_PROXY_EXTENSIONS = /\.(jpg|jpeg|png|gif|webp)$/i
 
+/**
+ * 公共上游图片响应流式转发（CNB 与 S3 代理共用）：
+ * 校验 Content-Type / 20MB 上限、处理 ETag 304 协商缓存与 HEAD、流式转发并在客户端断开时取消上游读取
+ */
+async function pipeUpstreamImageResponse(req: any, res: any, response: globalThis.Response, cacheKey: string) {
+  const contentType = response.headers.get('content-type') || 'image/png'
+  // 上游返回非图片内容时拒绝，防止将 HTML/脚本作为图片代理输出
+  if (!contentType.startsWith('image/')) {
+    // 上游 body 必须消费掉，否则底层连接无法复用（keep-alive 泄漏）
+    await response.arrayBuffer().catch(() => {})
+    console.error(`❌ [Proxy] Unexpected content-type: ${contentType}`)
+    return res.status(502).json({ error: 'Upstream returned non-image content' })
+  }
+  const contentLength = response.headers.get('content-length')
+  // 代理上限 20MB：超限直接 413，避免拖垮实例带宽与内存
+  if (contentLength && Number(contentLength) > 20 * 1024 * 1024) {
+    await response.arrayBuffer().catch(() => {})
+    return res.status(413).json({ error: 'Image too large to proxy' })
+  }
+
+  const upstreamEtag =
+    response.headers.get('etag') ||
+    `"${crypto.createHash('md5').update(cacheKey + (contentLength || '')).digest('hex').slice(0, 16)}"`
+
+  res.setHeader('Content-Type', contentType)
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
+  res.setHeader('ETag', upstreamEtag)
+  res.setHeader('Access-Control-Allow-Origin', '*')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
+  if (contentLength) {
+    res.setHeader('Content-Length', contentLength)
+  }
+
+  // 协商缓存：客户端携带 If-None-Match 命中时直接 304，不下载并输出 body
+  if (req?.headers?.['if-none-match'] === upstreamEtag) {
+    await response.arrayBuffer().catch(() => {})
+    return res.status(304).end()
+  }
+
+  // HEAD 请求：仅返回头部信息，不读取并传输 body 流
+  if (req?.method === 'HEAD') {
+    await response.arrayBuffer().catch(() => {})
+    return res.status(200).end()
+  }
+
+  // 流式转发：边下边吐，并在客户端断开时取消上游读取，避免 drain 永不到来而挂住实例
+  if (response.body) {
+    const reader = response.body.getReader()
+    const onClose = () => reader.cancel().catch(() => {})
+    res.on?.('close', onClose)
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!res.write(value)) {
+          await new Promise<void>((resolve) => res.once('drain', resolve))
+        }
+      }
+      res.end()
+    } catch {
+      reader.cancel().catch(() => {})
+      if (!res.headersSent) {
+        return res.status(502).json({ error: 'Failed to stream from upstream' })
+      }
+      res.end()
+    } finally {
+      res.off?.('close', onClose)
+      reader.releaseLock()
+    }
+  } else {
+    const arrayBuffer = await response.arrayBuffer()
+    res.send(Buffer.from(arrayBuffer))
+  }
+}
+
 async function proxyImageRequest(
   baseUrl: string,
   requestConfig: { headers?: Record<string, string>; timeout?: number },
@@ -311,7 +402,7 @@ async function proxyImageRequest(
 
       // 方式2: 从 req.path 或 req.url 提取（EdgeOne 环境）
       if (!urlPath) {
-        const fullPath = req.path || req.url || ''
+        const fullPath = (req.path || req.url || '').split('?')[0]
         // 移除 /api/img/ 前缀
         const match = fullPath.match(/\/img\/(.+)/)
         if (match) {
@@ -319,19 +410,20 @@ async function proxyImageRequest(
         }
       }
 
-      if (!urlPath || urlPath.includes('..') || urlPath.includes('\\') || urlPath.startsWith('/')) {
+      const cleanPath = urlPath.split('?')[0]
+      if (!cleanPath || cleanPath.includes('..') || cleanPath.includes('\\') || cleanPath.startsWith('/')) {
         console.error('❌ [Proxy] Invalid path:', { params: req.params, path: req.path, url: req.url })
         return res.status(400).json({ error: 'Invalid image path' })
       }
 
       // 额外验证：只允许与上传白名单一致的图片扩展名
       // （SVG 可内嵌脚本存在 XSS 风险，bmp/ico 上传侧本就不允许，均不放行）
-      if (!ALLOWED_PROXY_EXTENSIONS.test(urlPath)) {
-        console.error('❌ [Proxy] Forbidden file type:', urlPath)
+      if (!ALLOWED_PROXY_EXTENSIONS.test(cleanPath)) {
+        console.error('❌ [Proxy] Forbidden file type:', cleanPath)
         return res.status(403).json({ error: 'Forbidden file type' })
       }
 
-      const target = new URL(urlPath, baseUrl)
+      const target = new URL(cleanPath, baseUrl)
       // SSRF 防护：路径若是绝对 URL 会覆盖 base，导致本接口沦为任意主机的开放代理。
       // 目标必须与 BASE_URL 同源，否则拒绝
       if (target.origin !== new URL(baseUrl).origin) {
@@ -353,72 +445,7 @@ async function proxyImageRequest(
       const response = await fetch(targetUrl, fetchOptions)
 
       if (response.ok) {
-        const contentType = response.headers.get('content-type') || 'image/png'
-        // 上游返回非图片内容时拒绝，防止将 HTML/脚本作为图片代理输出
-        if (!contentType.startsWith('image/')) {
-          // 上游 body 必须消费掉，否则底层连接无法复用（keep-alive 泄漏）
-          await response.arrayBuffer().catch(() => {})
-          console.error(`❌ [Proxy] Unexpected content-type: ${contentType}`)
-          return res.status(502).json({ error: 'Upstream returned non-image content' })
-        }
-        const contentLength = response.headers.get('content-length')
-        // 代理上限 20MB：超限直接 413，避免 arrayBuffer 全量进内存拖垮实例
-        if (contentLength && Number(contentLength) > 20 * 1024 * 1024) {
-          await response.arrayBuffer().catch(() => {})
-          return res.status(413).json({ error: 'Image too large to proxy' })
-        }
-
-        const upstreamEtag =
-          response.headers.get('etag') ||
-          `"${crypto.createHash('md5').update(urlPath + (contentLength || '')).digest('hex').slice(0, 16)}"`
-
-        res.setHeader('Content-Type', contentType)
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
-        res.setHeader('ETag', upstreamEtag)
-        res.setHeader('Access-Control-Allow-Origin', '*')
-        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
-        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
-        if (contentLength) {
-          res.setHeader('Content-Length', contentLength)
-        }
-
-        // 协商缓存：客户端携带 If-None-Match 命中时直接 304，不下载并输出 body
-        if (req?.headers?.['if-none-match'] === upstreamEtag) {
-          await response.arrayBuffer().catch(() => {})
-          return res.status(304).end()
-        }
-
-        // HEAD 请求：仅返回头部信息，不读取并传输 body 流
-        if (req?.method === 'HEAD') {
-          await response.arrayBuffer().catch(() => {})
-          return res.status(200).end()
-        }
-        // 流式转发：边下边吐，不在内存里攒完整文件（内存占用从 O(文件) 降到 O(分片)）
-        if (response.body) {
-          const reader = response.body.getReader()
-          try {
-            for (;;) {
-              const { done, value } = await reader.read()
-              if (done) break
-              if (!res.write(value)) {
-                await new Promise<void>((resolve) => res.once('drain', resolve))
-              }
-            }
-            res.end()
-          } catch {
-            reader.cancel().catch(() => {})
-            if (!res.headersSent) {
-              return res.status(502).json({ error: 'Failed to stream from upstream' })
-            }
-            res.end()
-          } finally {
-            reader.releaseLock()
-          }
-        } else {
-          // 极少数环境无 body 流，回退到旧的全量转发
-          const arrayBuffer = await response.arrayBuffer()
-          res.send(Buffer.from(arrayBuffer))
-        }
+        return await pipeUpstreamImageResponse(req, res, response, cleanPath)
       } else {
         console.error(`❌ [Proxy] Upstream error: ${response.status} ${response.statusText}`)
         res.status(response.status).json({
@@ -564,4 +591,4 @@ async function deleteFromCnb(urls: string[], paths: string[] = []): Promise<{ ok
   return { ok, failed, skipped }
 }
 
-export { proxyImageRequest as createProxyHandler, uploadToCnb, signAuthToken, verifyAuthToken, detectImageMime, securePasswordCompare, extractImagePath, fixMulterFilename, sanitizeFilename, buildPublicUrl, fetchCnbStorageUsage, deleteFromCnb, isValidImgPath, extractCnbImgPath, MAX_UPLOAD_MB, UPLOAD_RATE_LIMIT, ALLOWED_MIMES }
+export { proxyImageRequest as createProxyHandler, pipeUpstreamImageResponse, uploadToCnb, signAuthToken, verifyAuthToken, detectImageMime, securePasswordCompare, extractImagePath, fixMulterFilename, sanitizeFilename, buildPublicUrl, fetchCnbStorageUsage, deleteFromCnb, isValidImgPath, extractCnbImgPath, MAX_UPLOAD_MB, UPLOAD_RATE_LIMIT, ALLOWED_MIMES }

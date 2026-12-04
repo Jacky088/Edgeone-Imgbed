@@ -2,6 +2,7 @@
 import { ref, computed } from 'vue'
 // qrcode 体积较大，改为 toggleQr 内动态 import，首屏主包不再包含
 import { buildFormats, type UploadResult, type LinkFormatKey } from '@/utils/formatLinks'
+import { extractExtLabel } from '@/utils/format'
 import { copyTextFallback } from '@/utils/clipboard'
 import { Link2, Code2, Braces, Hash, Copy, Check, ChevronDown, Image as ImageIcon, Server, QrCode } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
@@ -11,14 +12,26 @@ const props = defineProps<{ info: UploadResult }>()
 // 链接以外的格式默认收起，批量上传时避免整页卡片过长
 const showMore = ref(false)
 
-// 嵌入哪种 URL：原图 or 缩略图
-const baseUrl = ref<'cdn' | 'thumb'>('cdn')
+// 嵌入哪种 URL：主图（WebP/直传） / 原图（双份共存时） / 缩略图
+const baseUrl = ref<'cdn' | 'original' | 'thumb'>('cdn')
+
+const activeFormatLabel = computed(() => {
+  if (baseUrl.value === 'original' && props.info.originalUrl) {
+    return extractExtLabel(props.info.originalUrl) || '原图'
+  }
+  if (baseUrl.value === 'thumb' && props.info.thumbnailUrl) {
+    return extractExtLabel(props.info.thumbnailUrl) || 'WEBP'
+  }
+  return ((props.info.type || '').split('/')[1] || extractExtLabel(props.info.url) || 'WEBP').toUpperCase()
+})
 
 const formats = computed(() => {
   const base =
     baseUrl.value === 'thumb' && props.info.thumbnailUrl
       ? props.info.thumbnailUrl
-      : props.info.url
+      : baseUrl.value === 'original' && props.info.originalUrl
+        ? props.info.originalUrl
+        : props.info.url
   return buildFormats(props.info, base)
 })
 
@@ -101,6 +114,9 @@ const toggleQr = async () => {
         <h3 class="text-lg font-bold text-gray-900 dark:text-white">上传成功</h3>
         <p class="truncate text-xs text-gray-500 dark:text-gray-400" :title="info.name">{{ info.name || '图片已处理并上传至云端' }}</p>
       </div>
+      <span class="shrink-0 rounded bg-gray-100 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide text-gray-600 dark:bg-gray-800 dark:text-gray-300">
+        {{ activeFormatLabel }}
+      </span>
       <span v-if="info.compressionRatio != null" class="shrink-0 rounded-full bg-green-50 px-2.5 py-1 text-[11px] font-bold text-green-600 dark:bg-green-900/30 dark:text-green-400">
         压缩 {{ info.compressionRatio.toFixed(0) }}%
       </span>
@@ -126,7 +142,7 @@ const toggleQr = async () => {
               @error="onPreviewError"
             />
             <div class="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 transition-opacity duration-300 group-hover:opacity-100">
-              <a :href="info.url" target="_blank" class="translate-y-2 transition-all duration-300 group-hover:translate-y-0">
+              <a :href="info.originalUrl || info.url" target="_blank" class="translate-y-2 transition-all duration-300 group-hover:translate-y-0">
                 <div class="flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs font-semibold text-gray-900 shadow-lg transition-transform hover:scale-105">
                   <ImageIcon class="h-3.5 w-3.5" />
                   查看原图
@@ -136,14 +152,21 @@ const toggleQr = async () => {
           </div>
         </div>
 
-        <!-- 缩略图 / 原图 切换 -->
-        <div v-if="info.thumbnailUrl" class="inline-flex items-center gap-1 rounded-full bg-gray-100 p-1 text-xs font-medium text-gray-500 dark:bg-gray-800 dark:text-gray-400">
+        <!-- 链接基准切换：主图（WebP）/ 原图（双份共存） / 缩略图 -->
+        <div v-if="info.thumbnailUrl || info.originalUrl" class="inline-flex items-center gap-1 rounded-full bg-gray-100 p-1 text-xs font-medium text-gray-500 dark:bg-gray-800 dark:text-gray-400">
           <button
             :class="baseUrl === 'cdn' ? 'bg-white text-indigo-600 shadow-sm dark:bg-gray-700 dark:text-indigo-300' : 'hover:text-gray-700 dark:hover:text-gray-200'"
             class="rounded-full px-3 py-1 transition-all"
             @click="baseUrl = 'cdn'"
+          >{{ info.originalUrl ? 'WebP' : '原图' }}</button>
+          <button
+            v-if="info.originalUrl"
+            :class="baseUrl === 'original' ? 'bg-white text-indigo-600 shadow-sm dark:bg-gray-700 dark:text-indigo-300' : 'hover:text-gray-700 dark:hover:text-gray-200'"
+            class="rounded-full px-3 py-1 transition-all"
+            @click="baseUrl = 'original'"
           >原图</button>
           <button
+            v-if="info.thumbnailUrl"
             :class="baseUrl === 'thumb' ? 'bg-white text-indigo-600 shadow-sm dark:bg-gray-700 dark:text-indigo-300' : 'hover:text-gray-700 dark:hover:text-gray-200'"
             class="rounded-full px-3 py-1 transition-all"
             @click="baseUrl = 'thumb'"

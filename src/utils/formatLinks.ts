@@ -4,6 +4,8 @@
 export interface UploadResult {
   url: string
   urlOriginal?: string
+  originalUrl?: string
+  originalSize?: number
   thumbnailUrl?: string
   thumbnailOriginalUrl?: string
   name?: string

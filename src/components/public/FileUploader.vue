@@ -252,6 +252,18 @@
         </div>
       </div>
     </Teleport>
+
+    <!-- 原图超限/空间不足时的二次确认弹窗 -->
+    <ConfirmDialog
+      :open="!!downgradeConfirm"
+      :title="downgradeConfirm?.title || ''"
+      :description="downgradeConfirm?.description || ''"
+      confirm-text="仅上传 WebP"
+      cancel-text="取消该图"
+      tone="warning"
+      @confirm="resolveDowngradeConfirm(true)"
+      @cancel="resolveDowngradeConfirm(false)"
+    />
   </div>
 </template>
 
@@ -260,10 +272,12 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import axios from '@/utils/axios'
 import type { AxiosProgressEvent } from 'axios'
 import { Progress } from '@/components/ui/progress'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import { toast } from 'vue-sonner'
 import { UploadCloud, XCircle, Loader2, FileImage, CheckCircle2, ArrowRight } from 'lucide-vue-next'
 import { useUploadSettings } from '@/composables/useUploadSettings'
 import { useBucket } from '@/composables/useBucket'
+import { useSiteConfig } from '@/composables/useSiteConfig'
 
 // 本机上传目标（顶栏下拉）：随每个上传请求下发，服务端校验
 import { useGlobalStats } from '@/composables/useGlobalStats'
@@ -291,6 +305,8 @@ interface Props {
 interface UploadInfo {
   url: string
   urlOriginal?: string
+  originalUrl?: string
+  originalSize?: number
   thumbnailUrl?: string
   thumbnailOriginalUrl?: string
   name: string
@@ -335,6 +351,7 @@ interface UploadTask {
   rawSize: number
   previewUrl: string
   file: File | null
+  originalFile: File | null
   thumbnailFile: File | null
   status: 'queued' | 'processing' | 'ready' | 'uploading' | 'success' | 'error'
   progress: number
@@ -389,6 +406,7 @@ const emit = defineEmits<{
 }>()
 
 const { settings } = useUploadSettings()
+const { maxUploadMb } = useSiteConfig()
 const { effectiveId, storages } = useBucket()
 // 分桶累计统计（配额前置校验用；服务端在上传接口仍会强制校验）
 const { stats: liveStats } = useGlobalStats()
@@ -398,6 +416,31 @@ const tasks = ref<UploadTask[]>([])
 const rejectedFiles = ref<RejectedFile[]>([])
 // 集中提示弹窗（格式拒绝 / CNB 5MB 超限），替代零散 toast
 const alertModal = ref<{ title: string; message: string } | null>(null)
+
+// 原图超限/空间不足时二次确认弹窗（并发上传时通过链式队列逐张弹窗）
+const downgradeConfirm = ref<{
+  title: string
+  description: string
+  resolve: (ok: boolean) => void
+} | null>(null)
+let confirmChain: Promise<boolean> = Promise.resolve(true)
+
+function requestDowngradeConfirm(title: string, description: string): Promise<boolean> {
+  const next = confirmChain.then(
+    () =>
+      new Promise<boolean>((resolve) => {
+        downgradeConfirm.value = { title, description, resolve }
+      }),
+  )
+  confirmChain = next.catch(() => false)
+  return next
+}
+
+function resolveDowngradeConfirm(ok: boolean) {
+  const cur = downgradeConfirm.value
+  downgradeConfirm.value = null
+  cur?.resolve(ok)
+}
 const CNB_MAX_BYTES = 5 * 1024 * 1024
 // 整批全部上传成功后置 true：顶部拖拽区恢复空状态，下方任务列表（完成状态）保留展示
 const batchCompleted = ref<boolean>(false)
@@ -568,16 +611,17 @@ async function onDrop(e: DragEvent): Promise<void> {
   }
 }
 
-// 单张压缩管线：批量主流程与失败重试共用，保证 GIF/原图直传判断一致
+// 单张压缩管线：批量主流程与失败重试共用，保证 GIF/原图/双份共存判断一致
 async function processTaskFile(t: UploadTask): Promise<void> {
-  // GIF 始终跳过压缩以保留动画；开启"保持原图"时全部跳过
-  const skipCompress =
-    t.rawFile.type === 'image/gif' || settings.value.keepOriginal
+  const mode = settings.value.uploadMode
+  // GIF 始终跳过压缩以保留动画；「原始」模式跳过压缩
+  const skipCompress = t.rawFile.type === 'image/gif' || mode === 'original'
 
   if (skipCompress) {
     // 原图直传：按命名规则重命名，尺寸直接读取
     const storedName = buildStoredName(t.rawName)
     t.file = new File([t.rawFile], storedName, { type: t.rawFile.type })
+    t.originalFile = null
     const dim = await readImageSize(t.rawFile)
     t.width = dim.width
     t.height = dim.height
@@ -596,6 +640,22 @@ async function processTaskFile(t: UploadTask): Promise<void> {
     })
     t.width = width
     t.height = height
+
+    // 双份共存：未实际压缩/缩小的 WebP 原图只存一份，其余保留原图用于双份上传
+    const isUnchangedWebp =
+      t.rawFile.type === 'image/webp' &&
+      compressedFile.size >= t.rawSize &&
+      props.maxWidth === 0 &&
+      props.maxHeight === 0
+    if (mode === 'both' && !isUnchangedWebp) {
+      const baseOrig = buildStoredName(t.rawName)
+      const origName = /\.[^.]+$/.test(baseOrig)
+        ? baseOrig.replace(/(\.[^.]+)$/, '_orig$1')
+        : `${baseOrig}_orig`
+      t.originalFile = new File([t.rawFile], origName, { type: t.rawFile.type })
+    } else {
+      t.originalFile = null
+    }
   }
 
   if (props.generateThumbnail) {
@@ -606,9 +666,10 @@ async function processTaskFile(t: UploadTask): Promise<void> {
     t.thumbnailSize = thumbnail.size
   }
 
-  // 秒传查重：对最终上传产物算 SHA-256（约 1ms/MB），失败不阻塞主流程
+  // 秒传查重：对最终上传产物算 SHA-256（含存储与上传模式，避免模式切换命中旧缓存）
   if (t.file) {
-    t.contentHash = await hashBlob(t.file)
+    const hash = await hashBlob(t.file)
+    t.contentHash = hash ? `${effectiveId.value}:${t.originalFile ? 'both' : mode}:${hash}` : null
   }
 }
 
@@ -685,6 +746,7 @@ async function handleFiles(list: File[]): Promise<void> {
     rawSize: f.size,
     previewUrl: URL.createObjectURL(f),
     file: null,
+    originalFile: null,
     thumbnailFile: null,
     status: 'queued',
     progress: 0,
@@ -876,12 +938,34 @@ onUnmounted(() => {
 // 单张上传 + 入批量落库队列；失败仅把该任务标记为 error，由调用方决定是否继续
 async function uploadSingle(t: UploadTask): Promise<void> {
   if (!t.file) return
-  // CNB 仓库单图上限 5MB：压缩产物（或原图直传）仍超限 → 该张失败，弹窗在批次收尾统一提示
-  if (effectiveId.value === 'cnb' && t.file.size > CNB_MAX_BYTES) {
+  const limitBytes = effectiveId.value === 'cnb' ? CNB_MAX_BYTES : maxUploadMb.value * 1024 * 1024
+  const limitText = effectiveId.value === 'cnb' ? 'CNB 仓库最大支持 5MB 图片' : `超过 ${maxUploadMb.value}MB 上限`
+
+  // 体积上限校验：WebP（或单图）超限直接失败并通知用户；仅原图超限则降级只传 WebP
+  if (t.file.size > limitBytes) {
     t.status = 'error'
-    t.errorMsg = 'CNB 仓库最大支持 5MB 图片'
-    cnbOversizeCount.value++
+    t.errorMsg =
+      t.originalFile && t.originalFile.size > limitBytes
+        ? `原图与压缩后的 WebP 均${limitText}`
+        : limitText
+    if (effectiveId.value === 'cnb') cnbOversizeCount.value++
+    toast.error(`「${t.rawName}」${t.errorMsg}`)
     return
+  }
+  if (t.originalFile && t.originalFile.size > limitBytes) {
+    const limitLabel = effectiveId.value === 'cnb' ? '5MB' : `${maxUploadMb.value}MB`
+    const origMb = (t.originalFile.size / 1024 / 1024).toFixed(2)
+    const webpMb = (t.file.size / 1024 / 1024).toFixed(2)
+    const proceed = await requestDowngradeConfirm(
+      `「${t.rawName}」原图超出 ${limitLabel} 上限`,
+      `原图体积 ${origMb}MB 已超过 ${limitLabel} 限制，无法同时保存原图；压缩后的 WebP 为 ${webpMb}MB（未超限）。是否仅上传压缩后的 WebP？`,
+    )
+    if (!proceed) {
+      t.status = 'error'
+      t.errorMsg = `已取消上传（原图超过 ${limitLabel}）`
+      return
+    }
+    t.originalFile = null
   }
   t.status = 'uploading'
   t.progress = 0
@@ -894,6 +978,8 @@ async function uploadSingle(t: UploadTask): Promise<void> {
       const uploadInfo: UploadInfo = {
         url: hit.url,
         urlOriginal: toCnbUrl(hit.url.replace('/api/img/', '/-/imgs/')),
+        originalUrl: hit.originalUrl,
+        originalSize: hit.originalSize,
         thumbnailUrl: hit.thumbnailUrl || '',
         name: t.rawName,
         size: hit.size,
@@ -928,6 +1014,18 @@ async function uploadSingle(t: UploadTask): Promise<void> {
         toast.error('当前存储桶空间已满，无法继续上传；请清理图片或调大配额')
         return
       }
+      if (t.originalFile && used + t.file.size + t.originalFile.size > quota) {
+        const proceed = await requestDowngradeConfirm(
+          `「${t.rawName}」存储空间不足以双份保存`,
+          `当前存储桶剩余空间不足以同时保存原图与 WebP，是否仅上传压缩后的 WebP？`,
+        )
+        if (!proceed) {
+          t.status = 'error'
+          t.errorMsg = '已取消上传（空间不足以双份保存）'
+          return
+        }
+        t.originalFile = null
+      }
     }
     if (props.generateThumbnail && t.thumbnailFile) {
       formData.append('thumbnail', t.thumbnailFile)
@@ -937,7 +1035,9 @@ async function uploadSingle(t: UploadTask): Promise<void> {
       headers: { 'Content-Type': 'multipart/form-data' },
       onUploadProgress: (e: AxiosProgressEvent) => {
         if (e.total) {
-          t.progress = Math.round((e.loaded / e.total) * 100)
+          // 双份上传时第一段占 70% 进度，第二段（原图）占 30%
+          const ratio = t.originalFile ? 0.7 : 1
+          t.progress = Math.round((e.loaded / e.total) * 100 * ratio)
         }
       },
       timeout: 60000,
@@ -947,11 +1047,40 @@ async function uploadSingle(t: UploadTask): Promise<void> {
       throw new Error(data.msg || '上传失败')
     }
 
+    // 双份共存：压缩 WebP 上传成功后，追加上传原图；原图失败时降级仅保留 WebP 并提示用户
+    let originalUrl: string | undefined
+    let originalSize: number | undefined
+    if (t.originalFile) {
+      try {
+        const origForm = new FormData()
+        origForm.append('file', t.originalFile)
+        origForm.append('storage', effectiveId.value)
+        const { data: origRes } = await axios.post<UploadResponse>('/upload/img', origForm, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+          onUploadProgress: (e: AxiosProgressEvent) => {
+            if (e.total) {
+              t.progress = 70 + Math.round((e.loaded / e.total) * 30)
+            }
+          },
+          timeout: 60000,
+        })
+        if (origRes.code !== 0) throw new Error(origRes.msg || '原图上传失败')
+        originalUrl = origRes.data.url
+        originalSize = t.originalFile.size
+      } catch (origErr) {
+        const msg = origErr instanceof Error ? origErr.message : '原图上传失败'
+        toast.warning(`「${t.rawName}」${msg}，已降级仅保留压缩后的 WebP`)
+      }
+    }
+    t.progress = 100
+
     const thumbnailUrl = data.data.thumbnailUrl || ''
     const recordId = crypto.randomUUID()
     const uploadInfo: UploadInfo = {
       url: data.data.url,
       urlOriginal: toCnbUrl(data.data?.assets?.path),
+      originalUrl,
+      originalSize,
       thumbnailUrl: thumbnailUrl,
       thumbnailOriginalUrl: toCnbUrl(data.data?.thumbnailAssets?.path),
       name: t.rawName,
@@ -973,6 +1102,8 @@ async function uploadSingle(t: UploadTask): Promise<void> {
     if (t.contentHash) {
       rememberHash(t.contentHash, {
         url: data.data.url,
+        originalUrl,
+        originalSize,
         thumbnailUrl: thumbnailUrl || undefined,
         recordId,
         name: t.rawName,
@@ -988,6 +1119,8 @@ async function uploadSingle(t: UploadTask): Promise<void> {
       id: recordId,
       name: t.rawName,
       url: data.data.url,
+      originalUrl,
+      originalSize,
       thumbnailUrl: thumbnailUrl || undefined,
       size: t.file.size,
       type: t.file.type,

@@ -85,8 +85,19 @@ const handleRetest = async (b: StorageBucketView) => {
     testingId.value = ''
   }
 }
-const handleSetActive = async (id: string) => {
+const pendingActiveId = ref<string | null>(null)
+const pendingActiveLabel = computed(() => {
+  if (!pendingActiveId.value) return ''
+  if (pendingActiveId.value === 'cnb') return 'CNB 对象存储'
+  return buckets.value.find((b) => b.id === pendingActiveId.value)?.label || pendingActiveId.value
+})
+const handleSetActive = (id: string) => {
   if (switchingId.value) return
+  pendingActiveId.value = id
+}
+const confirmSetActive = async () => {
+  const id = pendingActiveId.value
+  if (!id || switchingId.value) return
   switchingId.value = id
   try {
     const r = await setActive(id)
@@ -94,6 +105,7 @@ const handleSetActive = async (id: string) => {
       toast.success(r.message || '默认存储已切换')
       refreshBucketContext(true)
     } else toast.error(r.message || '切换失败')
+    pendingActiveId.value = null
   } finally {
     switchingId.value = ''
   }
@@ -121,17 +133,20 @@ const qualityOptions = [
   { value: 0.9, label: '0.9', hint: '最清晰' },
 ]
 
-// 「原始」= 不压缩、不转换，保持原始格式与大小；选择质量档位即代表开启压缩
+// 「原始」= 不压缩；「双份」= 同时保存压缩 WebP + 原图；选择质量档位时，若当前为原始模式则切回仅 WebP，若为双份则保持双份
 const pickQuality = (q: number) => {
-  settings.value.keepOriginal = false
+  if (settings.value.uploadMode === 'original') {
+    settings.value.uploadMode = 'webp'
+  }
   settings.value.quality = q
 }
 
-const currentModeText = computed(() =>
-  settings.value.keepOriginal
-    ? '原始（不压缩不转换）'
-    : `${settings.value.quality}（${qualityOptions.find((q) => q.value === settings.value.quality)?.hint || '自定义'}）`,
-)
+const currentModeText = computed(() => {
+  const qLabel = `${settings.value.quality}（${qualityOptions.find((q) => q.value === settings.value.quality)?.hint || '自定义'}）`
+  if (settings.value.uploadMode === 'original') return '原始（不压缩不转换）'
+  if (settings.value.uploadMode === 'both') return `双份共存 · 原图 + WebP ${qLabel}`
+  return `仅 WebP · ${qLabel}`
+})
 
 const maxDimensionOptions = [
   { value: 0, label: '不限制' },
@@ -154,7 +169,9 @@ const copyFormatOptions: Array<{ value: CopyFormat; label: string }> = [
   { value: 'bbcode', label: 'BBCode' },
 ]
 
+const resetConfirmOpen = ref(false)
 const handleReset = () => {
+  resetConfirmOpen.value = false
   suppressSaveToast = true
   resetSettings()
   toast.success('已恢复默认设置')
@@ -178,18 +195,18 @@ const handleReset = () => {
         <div class="card p-6 lg:col-span-2">
           <div class="flex flex-col gap-5">
             <div>
-              <p class="text-sm font-bold text-gray-900 dark:text-white">图片压缩</p>
+              <p class="text-sm font-bold text-gray-900 dark:text-white">图片压缩与保留策略</p>
               <p class="mt-1 text-xs leading-relaxed text-gray-500 dark:text-gray-400">
-                压缩时自动转为 WebP，质量越低体积越小；「原始」不压缩、不转换，保持原始格式和大小。
-                当前：{{ currentModeText }}（GIF 动图始终保留以维持动画）
+                压缩时自动转为 WebP；「原始」仅传原图；「双份共存」同时上传压缩 WebP 与原图（GIF 或未压缩图仅存一份，原图超限时弹窗确认是否仅传 WebP）。
+                当前：{{ currentModeText }}
               </p>
             </div>
             <div class="flex flex-wrap gap-2">
               <button
-                @click="settings.keepOriginal = true"
+                @click="settings.uploadMode = 'original'"
                 class="flex min-w-[64px] flex-col items-center rounded-xl px-3 py-2 text-sm font-bold transition-all"
                 :class="
-                  settings.keepOriginal
+                  settings.uploadMode === 'original'
                     ? 'brand-gradient text-white shadow-lg shadow-indigo-500/25'
                     : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
                 "
@@ -197,8 +214,23 @@ const handleReset = () => {
                 <span>原始</span>
                 <span
                   class="text-[10px] font-medium"
-                  :class="settings.keepOriginal ? 'text-white/80' : 'text-gray-400 dark:text-gray-500'"
-                >不压缩</span>
+                  :class="settings.uploadMode === 'original' ? 'text-white/80' : 'text-gray-400 dark:text-gray-500'"
+                >仅传原图</span>
+              </button>
+              <button
+                @click="settings.uploadMode = 'both'"
+                class="flex min-w-[72px] flex-col items-center rounded-xl px-3 py-2 text-sm font-bold transition-all"
+                :class="
+                  settings.uploadMode === 'both'
+                    ? 'brand-gradient text-white shadow-lg shadow-indigo-500/25'
+                    : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
+                "
+              >
+                <span>双份共存</span>
+                <span
+                  class="text-[10px] font-medium"
+                  :class="settings.uploadMode === 'both' ? 'text-white/80' : 'text-gray-400 dark:text-gray-500'"
+                >WebP+原图</span>
               </button>
               <button
                 v-for="q in qualityOptions"
@@ -206,7 +238,7 @@ const handleReset = () => {
                 @click="pickQuality(q.value)"
                 class="flex min-w-[64px] flex-col items-center rounded-xl px-3 py-2 text-sm font-bold transition-all"
                 :class="
-                  !settings.keepOriginal && settings.quality === q.value
+                  settings.uploadMode !== 'original' && settings.quality === q.value
                     ? 'brand-gradient text-white shadow-lg shadow-indigo-500/25'
                     : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
                 "
@@ -215,7 +247,7 @@ const handleReset = () => {
                 <span
                   v-if="q.hint"
                   class="text-[10px] font-medium"
-                  :class="!settings.keepOriginal && settings.quality === q.value ? 'text-white/80' : 'text-gray-400 dark:text-gray-500'"
+                  :class="settings.uploadMode !== 'original' && settings.quality === q.value ? 'text-white/80' : 'text-gray-400 dark:text-gray-500'"
                 >{{ q.hint }}</span>
               </button>
             </div>
@@ -223,7 +255,7 @@ const handleReset = () => {
         </div>
 
         <!-- 压缩尺寸上限（原始模式下不生效） -->
-        <div class="card p-6" :class="settings.keepOriginal ? 'opacity-50' : ''">
+        <div class="card p-6" :class="settings.uploadMode === 'original' ? 'opacity-50' : ''">
           <div class="flex items-start gap-3">
             <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-500 dark:bg-indigo-900/30 dark:text-indigo-400">
               <Ruler class="h-5 w-5" />
@@ -231,7 +263,7 @@ const handleReset = () => {
             <div class="min-w-[160px] flex-1">
               <p class="text-sm font-bold text-gray-900 dark:text-white">压缩尺寸上限</p>
               <p class="mt-1 text-xs leading-relaxed text-gray-500 dark:text-gray-400">
-                {{ settings.keepOriginal ? '原始模式下不压缩尺寸，此设置不生效' : '长边超过上限时等比缩小，进一步减小体积' }}
+                {{ settings.uploadMode === 'original' ? '原始模式下不压缩尺寸，此设置不生效' : '长边超过上限时等比缩小，进一步减小体积' }}
               </p>
               <div class="mt-3 flex flex-wrap gap-2">
                 <button
@@ -497,6 +529,17 @@ const handleReset = () => {
             @confirm="handleDeleteBucket"
             @cancel="deletingBucket = null"
           />
+
+          <ConfirmDialog
+            :open="!!pendingActiveId"
+            :title="`将默认存储切换为「${pendingActiveLabel}」？`"
+            description="切换后全局生效，所有设备的新上传将写入该存储；已上传的历史图片位置保持不变。"
+            confirm-text="确认切换"
+            tone="warning"
+            :loading="!!switchingId"
+            @confirm="confirmSetActive"
+            @cancel="!switchingId && (pendingActiveId = null)"
+          />
         </div>
 
         <!-- 列表每页条数 -->
@@ -544,13 +587,23 @@ const handleReset = () => {
       <!-- 恢复默认 -->
       <div class="flex justify-end">
         <button
-          @click="handleReset"
+          @click="resetConfirmOpen = true"
           class="flex h-10 items-center gap-2 rounded-xl bg-gray-100 px-4 text-sm font-semibold text-gray-600 transition-colors hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
         >
           <RotateCcw class="h-4 w-4" />
           恢复默认设置
         </button>
       </div>
+
+      <ConfirmDialog
+        :open="resetConfirmOpen"
+        title="恢复默认上传设置？"
+        description="将重置图片压缩、命名规则、复制格式与分页条数等偏好，并同步覆盖云端配置。"
+        confirm-text="恢复默认"
+        tone="warning"
+        @confirm="handleReset"
+        @cancel="resetConfirmOpen = false"
+      />
     </div>
   </AppShell>
 </template>

@@ -18,6 +18,8 @@ const UNSIGNED = 'UNSIGNED-PAYLOAD'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 process.chdir(root)
+// 本地开发允许 S3 Mock（127.0.0.1:9000），生产环境默认禁止内网探测
+process.env.ALLOW_LOCAL_S3 = process.env.ALLOW_LOCAL_S3 ?? '1'
 
 try {
   process.loadEnvFile(path.join(root, '.env.local'))

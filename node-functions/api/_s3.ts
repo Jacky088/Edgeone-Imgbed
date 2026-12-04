@@ -1,4 +1,6 @@
 import crypto from 'node:crypto'
+import dns from 'node:dns/promises'
+import net from 'node:net'
 
 // ===== 零依赖 S3 SigV4 客户端（PUT / GET / DELETE / ListObjectsV2 / HeadBucket）=====
 // 仅实现图床需要的最小操作子集；路径寻址默认 path-style（R2 / OSS / COS / MinIO 通吃）。
@@ -42,6 +44,72 @@ function parseEndpoint(endpoint: string): { scheme: string; host: string } {
   const m = endpoint.match(/^(https?):\/\/([^/]+)\/?$/)
   if (!m) throw new Error(`S3 endpoint 格式无效：${endpoint}`)
   return { scheme: m[1], host: m[2].toLowerCase() }
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const clean = ip.replace(/^\[|\]$/g, '').toLowerCase()
+  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
+  const v4 = clean.startsWith('::ffff:') ? clean.slice(7) : clean
+  if (net.isIPv4(v4)) {
+    const parts = v4.split('.').map(Number)
+    const [a, b] = parts
+    if (a === 0 || a === 10 || a === 127) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+    return false
+  }
+  if (net.isIPv6(clean)) {
+    if (clean === '::' || clean === '::1') return true
+    if (clean.startsWith('fc') || clean.startsWith('fd')) return true // unique local
+    if (clean.startsWith('fe8') || clean.startsWith('fe9') || clean.startsWith('fea') || clean.startsWith('feb')) return true // link-local
+    return false
+  }
+  return false
+}
+
+/**
+ * SSRF 防护：校验 S3 endpoint 协议与目标主机（禁止探测内网、回环及云元数据 IP）。
+ * 本地联调可通过 ALLOW_LOCAL_S3=1 放行本机/内网 S3 Mock。
+ */
+export async function assertSafeS3Endpoint(endpoint: string): Promise<void> {
+  let u: URL
+  try {
+    u = new URL(endpoint)
+  } catch {
+    throw new Error('S3 endpoint 格式无效')
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+    throw new Error('S3 endpoint 仅支持 http/https 协议')
+  }
+  if (u.username || u.password || (u.pathname !== '/' && u.pathname !== '') || u.search || u.hash) {
+    throw new Error('S3 endpoint 必须是裸域名（不带路径、查询参数或凭据）')
+  }
+  if (process.env.ALLOW_LOCAL_S3 === '1') return
+
+  if (u.protocol !== 'https:') {
+    throw new Error('生产环境 S3 endpoint 必须使用 https')
+  }
+  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error('禁止使用本地或内网 S3 endpoint')
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error('禁止探测内网或保留 IP 地址')
+    }
+    return
+  }
+  try {
+    const records = await dns.lookup(host, { all: true })
+    if (records.some((r) => isPrivateOrReservedIp(r.address))) {
+      throw new Error('S3 endpoint 解析到内网或保留 IP，已拒绝')
+    }
+  } catch (e: unknown) {
+    if (e instanceof Error && e.message.includes('内网或保留')) throw e
+    // DNS 解析失败时交由后续 fetch 报错
+  }
 }
 
 interface SignedRequest {
@@ -215,9 +283,12 @@ export async function s3DeleteObjects(cfg: S3Config, keys: string[]): Promise<{ 
   try {
     const resp = await s3Fetch(cfg, signed, body)
     const text = await resp.text()
-    // Quiet 模式只返回 <Error> 块；逐键对照失败清单
+    // Quiet 模式只返回 <Error> 块；逐键对照失败清单（先匹配 <Error> 块再提取 <Key>，兼容字段顺序不同的 S3 服务）
     const failedSet = new Set<string>()
-    for (const m of text.matchAll(/<Error><Key>([\s\S]*?)<\/Key>/g)) failedSet.add(xmlDecode(m[1]))
+    for (const block of text.matchAll(/<Error>([\s\S]*?)<\/Error>/g)) {
+      const k = firstTag(block[1], 'Key')
+      if (k) failedSet.add(k)
+    }
     for (const k of keys) (failedSet.has(k) ? failed : ok).push(k)
   } catch {
     return { ok, failed: [...keys] }

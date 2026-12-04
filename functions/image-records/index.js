@@ -34,6 +34,7 @@ import {
 // 字段长度上限：索引条目直接包含这些字段，超长值会把索引推入分片膨胀
 function normalizeRecord(record) {
   const size = Number(record.size)
+  const originalSize = Number(record.originalSize)
   const width = Number(record.width)
   const height = Number(record.height)
   const clip = (v, max) => {
@@ -44,8 +45,10 @@ function normalizeRecord(record) {
     id: record.id,
     name: clip(record.name, 200),
     url: clip(record.url, 1024),
+    originalUrl: record.originalUrl ? clip(record.originalUrl, 1024) : undefined,
     thumbnailUrl: record.thumbnailUrl ? clip(record.thumbnailUrl, 1024) : undefined,
     size: Number.isFinite(size) && size > 0 ? Math.round(size) : 0,
+    originalSize: Number.isFinite(originalSize) && originalSize > 0 ? Math.round(originalSize) : undefined,
     type: clip(record.type, 100),
     createdAt: Number(record.createdAt) || Date.now(),
     width: Number.isFinite(width) && width > 0 ? Math.round(width) : undefined,
@@ -80,8 +83,10 @@ async function updateIndex(normalized) {
     id: normalized.id,
     name: normalized.name,
     url: normalized.url,
+    originalUrl: normalized.originalUrl,
     thumbnailUrl: normalized.thumbnailUrl,
     size: normalized.size,
+    originalSize: normalized.originalSize,
     type: normalized.type,
     createdAt: normalized.createdAt,
     width: normalized.width,
@@ -109,14 +114,28 @@ export async function onRequest({ request, env }) {
       return json(0, '获取成功', { ...doc, stats: buildStorageBreakdown(index) })
     }
 
+    const isStorageWrite =
+      request.method !== 'GET' &&
+      (url.searchParams.get('storage-bucket') === '1' ||
+        url.searchParams.get('storage-active') === '1' ||
+        url.searchParams.get('storage-test-result') === '1')
+    const isSettingsWrite =
+      request.method !== 'GET' && url.searchParams.get('site-settings') === '1'
+
     const isAdminOp =
       request.method === 'DELETE' ||
+      isStorageWrite ||
+      isSettingsWrite ||
       url.searchParams.get('storage-write') === '1' ||
       url.searchParams.get('settings-write') === '1' ||
       url.searchParams.get('purge') === '1'
 
     if (!(await isAuthorized(request, env, isAdminOp ? 'admin' : 'read'))) {
       return json(401, '未授权访问（管理操作受限）', null, 401)
+    }
+
+    if (isStorageWrite && !env?.SITE_PASSWORD && !env?.ADMIN_PASSWORD) {
+      return json(403, '开放访问模式下未开放存储桶管理，请先设置 SITE_PASSWORD 或 ADMIN_PASSWORD', null, 403)
     }
 
     const ip = getClientIp(request)
@@ -158,11 +177,11 @@ export async function onRequest({ request, env }) {
         // 200 + code:1 让具体原因直达前端；非 2xx 会被 axios 抛异常吞掉原因
         return json(1, msgs[listed.reason] || 'CNB 资产接口不可用', null)
       }
-      // 引用集 = 全部记录（含回收站，软删除的图仍可能被恢复）的主图 + 缩略图 imgPath
+      // 引用集 = 全部记录（含回收站，软删除的图仍可能被恢复）的主图 + 原图 + 缩略图 imgPath
       const all = await records()
       const referenced = new Set()
       for (const record of all) {
-        for (const u of [record.url, record.thumbnailUrl]) {
+        for (const u of [record.url, record.originalUrl, record.thumbnailUrl]) {
           const p = cnbImgPathOf(u)
           if (p) referenced.add(p)
         }
@@ -210,7 +229,7 @@ export async function onRequest({ request, env }) {
         const pos = doc.buckets.findIndex((b) => b.id === checked.value.id)
         if (pos >= 0) doc.buckets[pos] = checked.value
         else doc.buckets.push(checked.value)
-        await writeStorageConfig(doc)
+        await writeStorageConfig(doc, env)
         return json(0, '已保存', maskBucket(checked.value))
       }
 
@@ -223,7 +242,7 @@ export async function onRequest({ request, env }) {
           return json(1, '目标存储不存在', null, 400)
         }
         doc.active = target
-        await writeStorageConfig(doc)
+        await writeStorageConfig(doc, env)
         return json(0, target === 'cnb' ? '已切换回 CNB 存储' : `默认存储已切换为 ${target}`, { active: target })
       }
 
@@ -241,7 +260,7 @@ export async function onRequest({ request, env }) {
           bucket.lastTestAt = Date.now()
           bucket.lastTestOk = false
         }
-        await writeStorageConfig(doc)
+        await writeStorageConfig(doc, env)
         return json(0, '已更新', maskBucket(bucket))
       }
     }
@@ -373,8 +392,10 @@ export async function onRequest({ request, env }) {
               ...entry,
               name: n.name,
               url: n.url,
+              originalUrl: n.originalUrl,
               thumbnailUrl: n.thumbnailUrl,
               size: n.size,
+              originalSize: n.originalSize,
               type: n.type,
               createdAt: n.createdAt,
               width: n.width,

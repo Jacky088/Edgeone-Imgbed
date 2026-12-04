@@ -1,5 +1,5 @@
 import crypto from 'node:crypto'
-import { deleteFromCnb, getInternalAuthSecret } from './_utils'
+import { deleteFromCnb, getInternalAuthSecret, pipeUpstreamImageResponse } from './_utils'
 import { s3DeleteObjects, s3GetObject, type S3Config } from './_s3'
 
 // ===== 多存储注册表：桶配置（KV，经边缘函数内部端点读取）+ 路由标记解析 + S3 代理/删除 =====
@@ -119,6 +119,26 @@ export async function getStorageStats(force = false): Promise<StorageStatsMap> {
   return (await fetchStorageContext(force))?.stats ?? {}
 }
 
+/** 解密 KV 中 enc:v1: 前缀的 S3 凭证；历史明文原样返回 */
+export function decryptKvSecret(val: string, secret: string | null): string {
+  if (!val || !secret || !val.startsWith('enc:v1:')) return val
+  const parts = val.split(':')
+  if (parts.length !== 4) return val
+  try {
+    const iv = Buffer.from(parts[2], 'base64url')
+    const ctWithTag = Buffer.from(parts[3], 'base64url')
+    if (ctWithTag.length < 16) return val
+    const ct = ctWithTag.subarray(0, ctWithTag.length - 16)
+    const tag = ctWithTag.subarray(ctWithTag.length - 16)
+    const key = crypto.createHash('sha256').update(`${secret}:kv-s3-enc:v1`).digest()
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv)
+    decipher.setAuthTag(tag)
+    return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8')
+  } catch {
+    return val
+  }
+}
+
 async function fetchStorageContext(force = false): Promise<{ doc: StorageConfigDoc; stats: StorageStatsMap } | null> {
   if (!force && configCache && Date.now() - configCache.at < CONFIG_CACHE_TTL_MS) {
     return configCache
@@ -136,9 +156,15 @@ async function fetchStorageContext(force = false): Promise<{ doc: StorageConfigD
       data: (StorageConfigDoc & { stats?: StorageStatsMap }) | null
     }
     if (code !== 0 || !data) throw new Error('bad payload')
+    const secret = getInternalAuthSecret()
+    const rawBuckets = Array.isArray(data.buckets) ? data.buckets : []
     const doc: StorageConfigDoc = {
       active: data.active || 'cnb',
-      buckets: Array.isArray(data.buckets) ? data.buckets : [],
+      buckets: rawBuckets.map((b) => ({
+        ...b,
+        accessKeyId: decryptKvSecret(b.accessKeyId, secret),
+        secretAccessKey: decryptKvSecret(b.secretAccessKey, secret),
+      })),
     }
     const ctx = { doc, stats: data.stats && typeof data.stats === 'object' ? data.stats : {} }
     configCache = { at: Date.now(), ...ctx }
@@ -198,75 +224,14 @@ export function toS3Config(b: StorageBucket): S3Config {
 
 const ALLOWED_PROXY_EXTENSIONS = /\.(jpg|jpeg|png|gif|webp)$/i
 
-const S3_PROXY_MAX_BYTES = 20 * 1024 * 1024
-
 /** S3 对象流式代理：SigV4 GET 后原样转发（校验与缓存策略与 CNB 代理一致） */
-export async function proxyS3Request(cfg: StorageBucket, key: string, res: any): Promise<void> {
+export async function proxyS3Request(cfg: StorageBucket, key: string, req: any, res: any): Promise<void> {
   if (!key || key.includes('..') || key.includes('\\') || !ALLOWED_PROXY_EXTENSIONS.test(key)) {
     return res.status(403).json({ error: 'Forbidden image path' })
   }
   try {
     const resp = await s3GetObject(toS3Config(cfg), key)
-    const contentType = resp.headers.get('content-type') || 'application/octet-stream'
-    if (!contentType.startsWith('image/')) {
-      await resp.arrayBuffer().catch(() => {})
-      return res.status(502).json({ error: 'Upstream returned non-image content' })
-    }
-    const contentLength = resp.headers.get('content-length')
-    // 与 CNB 代理同款尺寸上限：桶内非图床大对象（仅扩展名巧合）不拖垮实例带宽
-    if (contentLength && Number(contentLength) > S3_PROXY_MAX_BYTES) {
-      await resp.arrayBuffer().catch(() => {})
-      return res.status(413).json({ error: 'Image too large to proxy' })
-    }
-    const s3Etag =
-      resp.headers.get('etag') ||
-      `"${crypto.createHash('md5').update(key + (contentLength || '')).digest('hex').slice(0, 16)}"`
-
-    res.setHeader('Content-Type', contentType)
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
-    res.setHeader('ETag', s3Etag)
-    res.setHeader('Access-Control-Allow-Origin', '*')
-    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
-    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
-    if (contentLength) {
-      res.setHeader('Content-Length', contentLength)
-    }
-
-    // 协商缓存：客户端携带 If-None-Match 命中时直接 304
-    if (res.req?.headers?.['if-none-match'] === s3Etag) {
-      await resp.arrayBuffer().catch(() => {})
-      return res.status(304).end()
-    }
-
-    // HEAD 请求：只返回头，不流式传输 body
-    if (res.req?.method === 'HEAD') {
-      await resp.arrayBuffer().catch(() => {})
-      return res.status(200).end()
-    }
-    if (resp.body) {
-      const reader = resp.body.getReader()
-      // 客户端断开时取消上游读取，避免 drain 永不到来而挂住实例
-      const onClose = () => reader.cancel().catch(() => {})
-      res.on('close', onClose)
-      try {
-        for (;;) {
-          const { done, value } = await reader.read()
-          if (done) break
-          if (!res.write(value)) await new Promise<void>((resolve) => res.once('drain', resolve))
-        }
-        res.end()
-      } catch {
-        reader.cancel().catch(() => {})
-        if (!res.headersSent) res.status(502).json({ error: 'Failed to stream from upstream' })
-        else res.end()
-      } finally {
-        res.off('close', onClose)
-        reader.releaseLock()
-      }
-    } else {
-      const buf = await resp.arrayBuffer()
-      res.send(Buffer.from(buf))
-    }
+    await pipeUpstreamImageResponse(req, res, resp, key)
   } catch (e: unknown) {
     const err = e as Error & { status?: number }
     const status = err.status && err.status >= 400 && err.status < 600 ? err.status : 502

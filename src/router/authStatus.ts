@@ -9,7 +9,7 @@ export function loadAuthStatus(): Promise<void> {
   if (passwordEnabled !== null) return Promise.resolve()
   if (!pending) {
     pending = axios
-      .get('/auth/status', { baseURL: '', timeout: 5000 })
+      .get('/auth/status', { timeout: 5000 })
       .then(({ data }) => {
         if (data?.code === 0) passwordEnabled = data.data?.passwordEnabled !== false
       })

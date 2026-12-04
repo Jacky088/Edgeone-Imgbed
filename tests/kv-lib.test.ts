@@ -13,7 +13,7 @@ import {
   INDEX_SHARD_PREFIX,
 } from '../functions/image-records/_lib.js'
 import { onRequest } from '../functions/image-records/index.js'
-import { normalizeSiteSettings, buildStorageBreakdown, validateBucketInput, purgeExpired } from '../functions/image-records/_lib.js'
+import { normalizeSiteSettings, buildStorageBreakdown, validateBucketInput, purgeExpired, splitSourcePaths } from '../functions/image-records/_lib.js'
 
 const now = Date.now()
 const records = [
@@ -411,7 +411,7 @@ describe('normalizeSiteSettings（站点设置云端同步：白名单 + 钳制�
     })
     expect(out).toEqual({
       uploadSettings: {
-        quality: 0.8, generateThumbnail: true, keepOriginal: false, maxDimension: 1920,
+        quality: 0.8, generateThumbnail: true, keepOriginal: false, uploadMode: 'webp', maxDimension: 1920,
         namingRule: 'random', defaultCopyFormat: 'markdown', autoCopy: true, pageSize: 50,
       },
       theme: 'dark',
@@ -440,7 +440,7 @@ describe('normalizeSiteSettings（站点设置云端同步：白名单 + 钳制�
     })
     expect(out).toEqual({
       uploadSettings: {
-        quality: 0.7, generateThumbnail: true, keepOriginal: false, maxDimension: 0,
+        quality: 0.7, generateThumbnail: true, keepOriginal: false, uploadMode: 'webp', maxDimension: 0,
         namingRule: 'timestamp', defaultCopyFormat: 'url', autoCopy: false, pageSize: 20,
       },
     })
@@ -553,5 +553,78 @@ describe('purgeExpired（到期清理：源文件与记录体同步删除）', (
     const out = await purgeExpired(records, null, true)
     expect(out.filter((r) => r.id === 'old1')).toHaveLength(1)
     expect(kv!.store.has('image_old1')).toBe(true)
+  })
+})
+
+describe('onRequest 管理端点鉴权与开放模式防护', () => {
+  function makeFakeKV() {
+    const store = new Map<string, string>()
+    return {
+      store,
+      get: async (k) => store.get(k) ?? null,
+      put: async (k, v) => store.set(k, String(v)),
+      delete: async (k) => store.delete(k),
+    }
+  }
+  let kv: ReturnType<typeof makeFakeKV> | null = null
+
+  beforeEach(() => {
+    kv = makeFakeKV()
+    ;(globalThis as any).IMG_RECORDS_KV = kv
+  })
+  afterEach(() => {
+    delete (globalThis as any).IMG_RECORDS_KV
+    kv = null
+  })
+
+  it('仅设置 ADMIN_PASSWORD 时，storage-bucket / storage-active / site-settings 写操作未授权返回 401', async () => {
+    const env = { ADMIN_PASSWORD: 'admin-only-password', AUTH_SECRET: 'test-secret' }
+    for (const qs of ['storage-bucket=1', 'storage-active=1', 'storage-test-result=1', 'site-settings=1']) {
+      const req = new Request(`https://example.com/image-records?${qs}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      const res = await onRequest({ request: req, env })
+      expect(res.status).toBe(401)
+    }
+  })
+
+  it('完全开放模式下（无密码），禁止修改存储桶配置（403）', async () => {
+    const req = new Request('https://example.com/image-records?storage-bucket=1', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+    const res = await onRequest({ request: req, env: {} })
+    expect(res.status).toBe(403)
+  })
+})
+
+describe('双份共存（uploadMode=both & originalUrl/originalSize）', () => {
+  it('normalizeSiteSettings 支持 uploadMode=both，且兼容旧 keepOriginal=true', () => {
+    const both = normalizeSiteSettings({ uploadSettings: { uploadMode: 'both', quality: 0.8 } })
+    expect(both!.uploadSettings!.uploadMode).toBe('both')
+    expect(both!.uploadSettings!.keepOriginal).toBe(false)
+
+    const legacy = normalizeSiteSettings({ uploadSettings: { keepOriginal: true } })
+    expect(legacy!.uploadSettings!.uploadMode).toBe('original')
+    expect(legacy!.uploadSettings!.keepOriginal).toBe(true)
+  })
+
+  it('splitSourcePaths 与 buildStorageBreakdown 纳入 originalUrl 与 originalSize', () => {
+    const recs = [
+      {
+        url: 'https://x.example.com/api/img/s3-r2/1.webp',
+        originalUrl: 'https://x.example.com/api/img/s3-r2/1_orig.jpg',
+        thumbnailUrl: 'https://x.example.com/api/img/s3-r2/1_thumb.webp',
+        size: 100,
+        originalSize: 500,
+      },
+    ]
+    const paths = splitSourcePaths(recs)
+    expect(paths.s3Paths).toEqual(['s3-r2/1.webp', 's3-r2/1_orig.jpg', 's3-r2/1_thumb.webp'])
+    const stats = buildStorageBreakdown(recs)
+    expect(stats).toEqual({ r2: { count: 1, size: 600 } })
   })
 })

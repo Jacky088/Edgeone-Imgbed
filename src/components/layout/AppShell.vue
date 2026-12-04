@@ -19,6 +19,7 @@ import {
 import ThemeToggle from '@/components/ThemeToggle.vue'
 import BucketBadge from '@/components/BucketBadge.vue'
 import AboutModal from '@/components/AboutModal.vue'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import { useGlobalStats } from '@/composables/useGlobalStats'
 import { useStorageUsage, cnbUsageErrorText } from '@/composables/useStorageUsage'
 
@@ -123,7 +124,12 @@ const quotaPct = computed(() =>
   quotaBytes.value > 0 ? Math.min(100, Math.round((usedBytes.value / quotaBytes.value) * 100)) : 0,
 )
 
+const logoutConfirmOpen = ref(false)
 const handleLogout = () => {
+  logoutConfirmOpen.value = true
+}
+const confirmLogout = () => {
+  logoutConfirmOpen.value = false
   sessionStorage.removeItem('site_access_token')
   localStorage.removeItem('site_access_token')
   router.push('/login')
@@ -519,6 +525,17 @@ const handleLogout = () => {
 
       <!-- 关于项目弹窗 -->
       <AboutModal :open="showAbout" @close="showAbout = false" />
+
+      <!-- 退出登录二次确认 -->
+      <ConfirmDialog
+        :open="logoutConfirmOpen"
+        title="确定退出登录？"
+        description="将清除本设备保存的登录凭证，下次访问需要重新输入口令。"
+        confirm-text="退出登录"
+        tone="warning"
+        @confirm="confirmLogout"
+        @cancel="logoutConfirmOpen = false"
+      />
     </div>
   </div>
 </template>

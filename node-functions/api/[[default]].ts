@@ -16,7 +16,7 @@ import {
   UPLOAD_RATE_LIMIT,
   ALLOWED_MIMES,
 } from './_utils'
-import { s3PutObject, s3ProbeBucket } from './_s3'
+import { s3PutObject, s3ProbeBucket, assertSafeS3Endpoint } from './_s3'
 import {
   parseStoragePath,
   getStorageConfig,
@@ -54,10 +54,10 @@ const requestConfig = {
   timeout: 5000,
   headers: {
     Accept: 'image/*, */*',
-    'User-Agent': 'Edgeone-Imgbed/1.6.0 (+https://github.com/Jacky088/Edgeone-Imgbed)',
+    'User-Agent': 'Edgeone-Imgbed/1.7.0 (+https://github.com/Jacky088/Edgeone-Imgbed)',
   },
 }
-const BASE_URL = 'https://cnb.cool/' + process.env.SLUG_IMG + '/-/imgs/'
+const getCnbBaseUrl = () => (process.env.SLUG_IMG ? `https://cnb.cool/${process.env.SLUG_IMG}/-/imgs/` : '')
 
 // 启动时校验关键环境变量：缺失时打清晰日志（不打印密钥本身），避免上传时报含糊错误
 for (const key of ['SLUG_IMG', 'TOKEN_IMG']) {
@@ -119,7 +119,7 @@ app.use((req, res, next) => {
     }
     return rateLimiter(120, 60000)(req, res, () => {
       // 多存储分流：按路径标记路由到 CNB 或对应 S3 桶（标记规则见 _storage.ts）
-      const fullPath = req.path || req.url || ''
+      const fullPath = (req.path || req.url || '').split('?')[0]
       const match = fullPath.match(/\/img\/(.+)/)
       const urlPath = match ? match[1] : ''
       if (!urlPath || urlPath.includes('..') || urlPath.includes('\\') || urlPath.startsWith('/')) {
@@ -131,7 +131,11 @@ app.use((req, res, next) => {
       }
       const parsed = parseStoragePath(urlPath)
       if (parsed.storage === 'cnb') {
-        return createProxyHandler(BASE_URL, requestConfig, req, res)
+        const cnbBaseUrl = getCnbBaseUrl()
+        if (!cnbBaseUrl) {
+          return res.status(503).json({ error: 'CNB storage is not configured' })
+        }
+        return createProxyHandler(cnbBaseUrl, requestConfig, req, res)
       }
       return (async () => {
         const doc = await getStorageConfig()
@@ -145,7 +149,7 @@ app.use((req, res, next) => {
         } catch {
           // 保留原样
         }
-        return proxyS3Request(bucket, key, res)
+        return proxyS3Request(bucket, key, req, res)
       })()
     })
   }
@@ -188,7 +192,7 @@ app.post(
 
 app.post(
   '/upload/img',
-  sharedRateLimiter(UPLOAD_RATE_LIMIT, 60000), // 上传限流可配（UPLOAD_RATE_LIMIT，默认 120/分钟，覆盖批量上传场景；跨实例共享计数）
+  rateLimiter(UPLOAD_RATE_LIMIT, 60000), // 已鉴权上传走内存快路径限流，避免每图额外 2 次 Blob 存储往返
   authMiddleware, // 添加身份验证
   upload.fields([
     { name: 'file', maxCount: 1 },
@@ -269,12 +273,11 @@ app.post(
       return res.status(404).json(reply(1, '未启用 API Token（需设置 PICGO_TOKEN 环境变量）', null))
     }
     const ip = getClientIp(req)
-    if (await sharedLimiter(`picgo-fail:${ip}`, 5, 60000)) {
-      return res.status(429).json(reply(429, 'PicGo 认证失败次数过多，请稍后再试', null))
-    }
     const authHeader = req.headers.authorization || ''
     if (!authHeader.startsWith('Basic ')) {
-      await sharedLimiter(`picgo-fail:${ip}`, 5, 60000)
+      if (await sharedLimiter(`picgo-fail:${ip}`, 5, 60000)) {
+        return res.status(429).json(reply(429, 'PicGo 认证失败次数过多，请稍后再试', null))
+      }
       return res.status(401).json(reply(401, '缺少 Basic 认证', null))
     }
     try {
@@ -284,12 +287,16 @@ app.post(
       const user = idx >= 0 ? decoded.slice(0, idx) : decoded
       const pass = idx >= 0 ? decoded.slice(idx + 1) : ''
       if (user !== 'api' || !securePasswordCompare(pass, picgoToken)) {
-        await sharedLimiter(`picgo-fail:${ip}`, 5, 60000)
+        if (await sharedLimiter(`picgo-fail:${ip}`, 5, 60000)) {
+          return res.status(429).json(reply(429, 'PicGo 认证失败次数过多，请稍后再试', null))
+        }
         return res.status(401).json(reply(401, 'API Token 无效', null))
       }
       return next()
     } catch {
-      await sharedLimiter(`picgo-fail:${ip}`, 5, 60000)
+      if (await sharedLimiter(`picgo-fail:${ip}`, 5, 60000)) {
+        return res.status(429).json(reply(429, 'PicGo 认证失败次数过多，请稍后再试', null))
+      }
       return res.status(401).json(reply(401, '认证头解析失败', null))
     }
   },
@@ -383,6 +390,9 @@ app.post(
       if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) {
         return res.status(400).json(reply(1, '缺少端点、桶名或访问密钥', null))
       }
+
+      // SSRF 防护：禁止探测内网、回环及云元数据地址
+      await assertSafeS3Endpoint(endpoint)
 
       const probe = await s3ProbeBucket({
         id: String(body.id || 'probe'),

@@ -20,7 +20,7 @@ export function useSiteConfig() {
     if (fetched) return
     fetched = true
     try {
-      const { data } = await axios.get('/auth/status', { baseURL: '' })
+      const { data } = await axios.get('/auth/status')
       if (data?.code === 0) {
         passwordEnabled.value = data.data?.passwordEnabled !== false
       }

@@ -28,3 +28,20 @@ export function formatRecentTime(ts: number): string {
   if (sameDay) return `${pad(d.getHours())}:${pad(d.getMinutes())}`
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
+
+/** 从 URL 路径提取大写格式后缀（如 PNG / JPG / WEBP） */
+export function extractExtLabel(url?: string): string {
+  if (!url) return ''
+  const clean = url.split(/[?#]/)[0] || ''
+  const m = clean.match(/\.([a-zA-Z0-9]+)$/)
+  return m?.[1]?.toUpperCase() || ''
+}
+
+/** 组合格式标签：有 originalUrl 时显示 "WEBP · PNG"，否则显示主图格式 */
+export function formatTypeBadge(type?: string, originalUrl?: string): string {
+  const mainExt = ((type || '').split('/')[1] || '').toUpperCase()
+  const origExt = extractExtLabel(originalUrl)
+  if (origExt && mainExt && origExt !== mainExt) return `${mainExt} · ${origExt}`
+  if (origExt && !mainExt) return origExt
+  return mainExt || 'IMG'
+}

@@ -5,6 +5,8 @@
 
 export interface DedupEntry {
   url: string
+  originalUrl?: string
+  originalSize?: number
   thumbnailUrl?: string
   recordId: string
   name: string

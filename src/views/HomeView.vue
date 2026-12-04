@@ -105,6 +105,7 @@ interface RecentItem {
   id: string
   name: string
   url: string
+  originalUrl?: string
   thumbnailUrl?: string
   size: number
   type: string
@@ -213,6 +214,7 @@ const handleUploadSuccess = (info: UploadResult) => {
       id: info.recordId ?? info.url,
       name: info.name || '未命名',
       url: info.url,
+      originalUrl: info.originalUrl,
       thumbnailUrl: info.thumbnailUrl,
       size: info.size ?? 0,
       type: info.type || 'image/webp',

@@ -58,7 +58,15 @@ async function verifyAuthToken(token, env) {
     if (diff !== 0) return false
 
     const data = JSON.parse(b64urlDecode(payload))
-    return typeof data.exp === 'number' && data.exp > Date.now()
+    if (typeof data.exp !== 'number' || data.exp <= Date.now()) return false
+    if (env?.SITE_PASSWORD && typeof data.pf === 'string') {
+      const hash = new Uint8Array(
+        await crypto.subtle.digest('SHA-256', new TextEncoder().encode(env.SITE_PASSWORD)),
+      )
+      const expectedPf = b64urlEncode(hash).slice(0, 8)
+      if (data.pf !== expectedPf) return false
+    }
+    return true
   } catch {
     return false
   }
@@ -233,8 +241,10 @@ function buildIndex(records) {
       id: r.id,
       name: r.name,
       url: r.url,
+      originalUrl: r.originalUrl,
       thumbnailUrl: r.thumbnailUrl,
       size: r.size,
+      originalSize: r.originalSize,
       type: r.type,
       createdAt: r.createdAt,
       width: r.width,
@@ -465,6 +475,12 @@ function buildStorageBreakdown(records) {
     const bucket = (out[key] = out[key] || { count: 0, size: 0 })
     bucket.count++
     bucket.size += Number(r.size) || 0
+    if (r.originalUrl && Number(r.originalSize) > 0) {
+      const origMarker = storageMarkerOf(r.originalUrl)
+      const origKey = origMarker ? origMarker.id : key
+      const origBucket = (out[origKey] = out[origKey] || { count: 0, size: 0 })
+      origBucket.size += Number(r.originalSize) || 0
+    }
   }
   return out
 }
@@ -620,8 +636,35 @@ async function readStorageConfig() {
   return { active: 'cnb', buckets: [] }
 }
 
-async function writeStorageConfig(doc) {
-  await IMG_RECORDS_KV.put(STORAGE_CONFIG_KEY, JSON.stringify(doc))
+async function deriveKvEncKey(secret) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${secret}:kv-s3-enc:v1`))
+  return crypto.subtle.importKey('raw', hash, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt'])
+}
+
+async function encryptKvSecret(plain, secret) {
+  if (!plain || !secret || String(plain).startsWith('enc:v1:')) return plain
+  const key = await deriveKvEncKey(secret)
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(plain)),
+  )
+  return `enc:v1:${b64urlEncode(iv)}:${b64urlEncode(ct)}`
+}
+
+async function writeStorageConfig(doc, env = null) {
+  const secret = env?.AUTH_SECRET
+  let toStore = doc
+  if (secret && Array.isArray(doc?.buckets)) {
+    const buckets = await Promise.all(
+      doc.buckets.map(async (b) => ({
+        ...b,
+        accessKeyId: await encryptKvSecret(b.accessKeyId, secret),
+        secretAccessKey: await encryptKvSecret(b.secretAccessKey, secret),
+      })),
+    )
+    toStore = { ...doc, buckets }
+  }
+  await IMG_RECORDS_KV.put(STORAGE_CONFIG_KEY, JSON.stringify(toStore))
 }
 
 // 掩码视图：显式白名单构造（新增敏感字段时默认不出前端，而非黑名单删除式）
@@ -736,7 +779,7 @@ function storageMarkerOf(recordUrl) {
 //（s3 的 path 为完整标记路径 s3-{id}/{key}；cnb 的 path 为裸 imgPath）
 function recordSources(record) {
   const out = []
-  for (const u of [record?.url, record?.thumbnailUrl]) {
+  for (const u of [record?.url, record?.originalUrl, record?.thumbnailUrl]) {
     if (!u) continue
     const t = storageMarkerOf(u)
     if (!t) continue
@@ -745,13 +788,13 @@ function recordSources(record) {
   return out
 }
 
-// 记录列表 → 按存储分组的源文件路径（主图 + 缩略图；S3 路径带完整标记，交 node 删除）
+// 记录列表 → 按存储分组的源文件路径（主图 + 原图 + 缩略图；S3 路径带完整标记，交 node 删除）
 function splitSourcePaths(records) {
   const cnbPaths = []
   const s3Paths = []
   const seenS3 = new Set()
   for (const r of Array.isArray(records) ? records : []) {
-    for (const u of [r?.url, r?.thumbnailUrl]) {
+    for (const u of [r?.url, r?.originalUrl, r?.thumbnailUrl]) {
       if (!u) continue
       const t = storageMarkerOf(u)
       if (!t) continue
@@ -871,10 +914,16 @@ function normalizeSiteSettings(input) {
   const out = {}
   const us = input.uploadSettings
   if (us && typeof us === 'object' && !Array.isArray(us)) {
+    const uploadMode = ['webp', 'original', 'both'].includes(us.uploadMode)
+      ? us.uploadMode
+      : us.keepOriginal === true
+        ? 'original'
+        : 'webp'
     out.uploadSettings = {
       quality: clampNum(us.quality, 0.3, 0.95, 0.7),
       generateThumbnail: us.generateThumbnail !== false,
-      keepOriginal: us.keepOriginal === true,
+      keepOriginal: uploadMode === 'original',
+      uploadMode,
       maxDimension: clampNum(us.maxDimension, 0, 20000, 0),
       namingRule: ['original', 'timestamp', 'random'].includes(us.namingRule) ? us.namingRule : 'timestamp',
       defaultCopyFormat: ['url', 'markdown', 'html', 'bbcode'].includes(us.defaultCopyFormat) ? us.defaultCopyFormat : 'url',
@@ -935,6 +984,7 @@ export {
   BUCKET_ID_RE,
   readStorageConfig,
   writeStorageConfig,
+  encryptKvSecret,
   maskBucket,
   validateBucketInput,
   storageMarkerOf,
