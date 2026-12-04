@@ -1651,6 +1651,13 @@ onUnmounted(() => {
                       <Copy class="h-3.5 w-3.5" /> 复制链接
                     </button>
                     <button
+                      v-if="!trashMode && item.originalUrl"
+                      @click="copyFormat({ ...item, url: item.originalUrl }, 'url'); closeMenus()"
+                      class="flex w-full items-center gap-2 px-4 py-2 text-left text-xs font-medium text-indigo-600 transition-colors hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-900/30"
+                    >
+                      <Copy class="h-3.5 w-3.5" /> 复制原图
+                    </button>
+                    <button
                       v-if="!trashMode"
                       @click="copyFormat(item, 'markdown'); closeMenus()"
                       class="flex w-full items-center gap-2 px-4 py-2 text-left text-xs font-medium text-gray-600 transition-colors hover:bg-gray-50 hover:text-indigo-600 dark:text-gray-300 dark:hover:bg-gray-700/60"
@@ -1688,9 +1695,9 @@ onUnmounted(() => {
                 </Transition>
                   </template>
               </div>
-              <!-- 左下：格式 badge -->
+              <!-- 左下：格式 badge（双份共存时显示 WEBP · PNG） -->
               <span class="absolute bottom-2.5 left-2.5 rounded-md bg-black/45 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white backdrop-blur-sm">
-                {{ (item.type || '').split('/')[1] || 'img' }}
+                {{ formatTypeBadge(item.type, item.originalUrl) }}
               </span>
               <!-- 右下：快捷复制链接 -->
               <button

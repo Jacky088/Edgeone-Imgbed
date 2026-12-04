@@ -158,7 +158,7 @@ const toggleQr = async () => {
             :class="baseUrl === 'cdn' ? 'bg-white text-indigo-600 shadow-sm dark:bg-gray-700 dark:text-indigo-300' : 'hover:text-gray-700 dark:hover:text-gray-200'"
             class="rounded-full px-3 py-1 transition-all"
             @click="baseUrl = 'cdn'"
-          >{{ info.originalUrl ? 'WebP' : '原图' }}</button>
+          >{{ info.originalUrl || info.type === 'image/webp' ? 'WebP' : '原图' }}</button>
           <button
             v-if="info.originalUrl"
             :class="baseUrl === 'original' ? 'bg-white text-indigo-600 shadow-sm dark:bg-gray-700 dark:text-indigo-300' : 'hover:text-gray-700 dark:hover:text-gray-200'"

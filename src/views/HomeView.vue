@@ -34,7 +34,7 @@ import { useRouter } from 'vue-router'
 import axios from '@/utils/axios'
 import { buildFormats, type UploadResult, type LinkFormatKey } from '@/utils/formatLinks'
 import { copyTextFallback } from '@/utils/clipboard'
-import { formatCompactSize, formatCompactCount, formatRecentTime } from '@/utils/format'
+import { formatCompactSize, formatCompactCount, formatRecentTime, formatTypeBadge } from '@/utils/format'
 import { useBucket } from '@/composables/useBucket'
 import { useGlobalStats } from '@/composables/useGlobalStats'
 import { useStorageUsage } from '@/composables/useStorageUsage'
@@ -402,6 +402,28 @@ const goBatch = () => router.push('/admin')
 
       <!-- 上传区 -->
       <div class="card overflow-hidden p-4 sm:p-6">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span class="text-gray-500 dark:text-gray-400">上传策略</span>
+          <div class="inline-flex items-center gap-1 rounded-xl bg-gray-100 p-1 dark:bg-gray-800">
+            <button
+              v-for="opt in ([
+                { value: 'webp', label: '仅 WebP' },
+                { value: 'both', label: '双份共存' },
+                { value: 'original', label: '仅原图' },
+              ] as const)"
+              :key="opt.value"
+              @click="settings.uploadMode = opt.value"
+              class="rounded-lg px-2.5 py-1 font-semibold transition-all"
+              :class="
+                settings.uploadMode === opt.value
+                  ? 'bg-white text-indigo-600 shadow-sm dark:bg-gray-700 dark:text-indigo-300'
+                  : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
+              "
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
         <!-- maxDimension 为长边上限：宽高传同一个值形成正方形包络盒，等价于"长边 ≤ 上限"；0 表示不限制 -->
         <FileUploader
           variant="hero"
@@ -546,7 +568,7 @@ const goBatch = () => router.push('/admin')
               <p class="truncate text-xs font-semibold text-gray-800 sm:text-sm dark:text-gray-100" :title="item.name">{{ item.name }}</p>
               <p class="mt-1 flex items-center gap-1.5 text-[11px] tabular-nums text-gray-400 dark:text-gray-500">
                 <span>{{ formatCompactSize(item.size) }}</span>
-                <span class="rounded bg-gray-100 px-1 py-px text-[10px] font-bold uppercase dark:bg-gray-800">{{ (item.type || '').split('/')[1] }}</span>
+                <span class="rounded bg-gray-100 px-1 py-px text-[10px] font-bold uppercase dark:bg-gray-800">{{ formatTypeBadge(item.type, item.originalUrl) }}</span>
                 <span>{{ formatRecentTime(item.createdAt) }}</span>
               </p>
               <div class="mt-2 flex items-center gap-1">
@@ -602,7 +624,7 @@ const goBatch = () => router.push('/admin')
               <p class="truncate text-xs font-semibold text-gray-800 sm:text-sm dark:text-gray-100" :title="item.name">{{ item.name }}</p>
               <p class="mt-0.5 flex items-center gap-1.5 text-[11px] tabular-nums text-gray-400 dark:text-gray-500">
                 <span>{{ formatCompactSize(item.size) }}</span>
-                <span class="hidden rounded bg-gray-100 px-1 py-px text-[10px] font-bold uppercase sm:inline dark:bg-gray-800">{{ (item.type || '').split('/')[1] }}</span>
+                <span class="hidden rounded bg-gray-100 px-1 py-px text-[10px] font-bold uppercase sm:inline dark:bg-gray-800">{{ formatTypeBadge(item.type, item.originalUrl) }}</span>
                 <span>{{ formatRecentTime(item.createdAt) }}</span>
               </p>
             </div>
