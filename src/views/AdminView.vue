@@ -1560,14 +1560,15 @@ onUnmounted(() => {
           <div
             v-for="(item, idx) in pagedList"
             :key="item.id"
-            class="card group overflow-hidden transition-all"
+            class="card group relative transition-all"
             :class="[
               isSelected(item.id) ? 'ring-2 ring-indigo-500 dark:ring-indigo-400' : 'hover:shadow-lg',
               focusIndex === ((page - 1) * pageSize + idx) ? 'ring-2 ring-indigo-400/60' : '',
+              openMenuId === item.id ? 'z-40' : '',
             ]"
           >
-            <!-- 缩略图区：hover 露出 checkbox + … 菜单；左下格式 badge；右下快捷复制 -->
-              <div class="relative aspect-[4/3] overflow-hidden bg-gray-100 dark:bg-gray-800">
+            <!-- 缩略图区：overflow-hidden 仅裁剪图片圆角，不裁剪右上角 … 弹出菜单 -->
+            <div class="relative aspect-[4/3] overflow-hidden rounded-t-2xl bg-gray-100 dark:bg-gray-800">
                 <button
                   @click="onThumbClick(item, $event)"
                   @touchstart="onThumbTouchStart(item, $event)"
@@ -1611,25 +1612,49 @@ onUnmounted(() => {
                 >
                   <Check v-if="isSelected(item.id)" class="h-4 w-4" />
                 </div>
-                <!-- 右上：选择模式为预览按钮；浏览模式为 … 更多菜单 -->
-                <div class="absolute right-2.5 top-2.5">
-                  <button
-                    v-if="selectMode"
-                    @click.stop="lightboxItem = item"
-                    class="flex h-7 w-7 items-center justify-center rounded-lg bg-white/90 text-gray-500 shadow-sm backdrop-blur transition-all hover:text-gray-800 dark:bg-gray-900/80 dark:text-gray-400 dark:hover:text-gray-100"
-                    title="预览大图"
-                  >
-                    <ZoomIn class="h-4 w-4" />
-                  </button>
-                  <template v-else>
-                    <button
-                    @click.stop="openMenuId = openMenuId === item.id ? null : item.id"
-                    class="flex h-7 w-7 items-center justify-center rounded-lg bg-white/90 text-gray-500 shadow-sm backdrop-blur transition-all hover:text-gray-800 dark:bg-gray-900/80 dark:text-gray-400 dark:hover:text-gray-100"
-                    :class="openMenuId === item.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'"
-                    title="更多操作"
-                  >
-                    <MoreHorizontal class="h-4 w-4" />
-                  </button>
+                <!-- 右上：选择模式为预览按钮；浏览模式为 … 更多菜单（置于 overflow-hidden 之外防止菜单被截断） -->
+              <!-- 左下：格式 badge（双份共存时显示 WEBP · PNG） -->
+              <span class="absolute bottom-2.5 left-2.5 rounded-md bg-black/45 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white backdrop-blur-sm">
+                {{ formatTypeBadge(item.type, item.originalUrl) }}
+              </span>
+              <!-- 右下：快捷复制链接 -->
+              <button
+                v-if="!trashMode"
+                @click.stop="copyFormat(item, 'url')"
+                title="复制链接"
+                class="absolute bottom-2 right-2 flex h-7 w-7 items-center justify-center rounded-lg bg-white/90 text-gray-500 opacity-0 shadow-sm backdrop-blur transition-all hover:text-indigo-600 group-hover:opacity-100 dark:bg-gray-900/80 dark:text-gray-400 dark:hover:text-indigo-300"
+              >
+                <Check v-if="copiedRecordId?.id === item.id && copiedRecordId?.key === 'url'" class="h-3.5 w-3.5 text-emerald-500" />
+                <LinkIcon v-else class="h-3.5 w-3.5" />
+              </button>
+              <button
+                v-else
+                @click.stop="restoreItem(item)"
+                title="恢复"
+                class="absolute bottom-2 right-2 flex h-7 w-7 items-center justify-center rounded-lg bg-white/90 text-gray-500 opacity-0 shadow-sm backdrop-blur transition-all hover:text-emerald-600 group-hover:opacity-100 dark:bg-gray-900/80 dark:text-gray-400 dark:hover:text-emerald-400"
+              >
+                <ArchiveRestore class="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <!-- 右上：选择模式为预览按钮；浏览模式为 … 更多菜单（置于 overflow-hidden 之外防止截断） -->
+            <div class="absolute right-2.5 top-2.5 z-10">
+              <button
+                v-if="selectMode"
+                @click.stop="lightboxItem = item"
+                class="flex h-7 w-7 items-center justify-center rounded-lg bg-white/90 text-gray-500 shadow-sm backdrop-blur transition-all hover:text-gray-800 dark:bg-gray-900/80 dark:text-gray-400 dark:hover:text-gray-100"
+                title="预览大图"
+              >
+                <ZoomIn class="h-4 w-4" />
+              </button>
+              <template v-else>
+                <button
+                  @click.stop="openMenuId = openMenuId === item.id ? null : item.id"
+                  class="flex h-7 w-7 items-center justify-center rounded-lg bg-white/90 text-gray-500 shadow-sm backdrop-blur transition-all hover:text-gray-800 dark:bg-gray-900/80 dark:text-gray-400 dark:hover:text-gray-100"
+                  :class="openMenuId === item.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'"
+                  title="更多操作"
+                >
+                  <MoreHorizontal class="h-4 w-4" />
+                </button>
                 <Transition
                   enter-active-class="transition duration-150 ease-out"
                   enter-from-class="opacity-0 -translate-y-1"
@@ -1693,30 +1718,7 @@ onUnmounted(() => {
                     </button>
                   </div>
                 </Transition>
-                  </template>
-              </div>
-              <!-- 左下：格式 badge（双份共存时显示 WEBP · PNG） -->
-              <span class="absolute bottom-2.5 left-2.5 rounded-md bg-black/45 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white backdrop-blur-sm">
-                {{ formatTypeBadge(item.type, item.originalUrl) }}
-              </span>
-              <!-- 右下：快捷复制链接 -->
-              <button
-                v-if="!trashMode"
-                @click.stop="copyFormat(item, 'url')"
-                title="复制链接"
-                class="absolute bottom-2 right-2 flex h-7 w-7 items-center justify-center rounded-lg bg-white/90 text-gray-500 opacity-0 shadow-sm backdrop-blur transition-all hover:text-indigo-600 group-hover:opacity-100 dark:bg-gray-900/80 dark:text-gray-400 dark:hover:text-indigo-300"
-              >
-                <Check v-if="copiedRecordId?.id === item.id && copiedRecordId?.key === 'url'" class="h-3.5 w-3.5 text-emerald-500" />
-                <LinkIcon v-else class="h-3.5 w-3.5" />
-              </button>
-              <button
-                v-else
-                @click.stop="restoreItem(item)"
-                title="恢复"
-                class="absolute bottom-2 right-2 flex h-7 w-7 items-center justify-center rounded-lg bg-white/90 text-gray-500 opacity-0 shadow-sm backdrop-blur transition-all hover:text-emerald-600 group-hover:opacity-100 dark:bg-gray-900/80 dark:text-gray-400 dark:hover:text-emerald-400"
-              >
-                <ArchiveRestore class="h-3.5 w-3.5" />
-              </button>
+              </template>
             </div>
             <!-- 信息区：文件名 + 大小/时间 + 底部四操作 -->
             <div class="p-3">
